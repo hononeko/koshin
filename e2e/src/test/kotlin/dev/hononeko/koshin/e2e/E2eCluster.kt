@@ -137,7 +137,7 @@ class E2eCluster(
     /** A consumer outside any worker, to bounce a delivery so a worker sees it as a redelivery. */
     fun consumer(): NatsJobQueueConsumer = NatsJobQueueConsumer(nats, natsConfig)
 
-    fun lockHolder(repo: RepoRef): String? = redis.sync().get(valkeyConfig.lockKeyFor(repo))
+    fun lockHolder(repo: RepoRef): String? = redis.sync()[valkeyConfig.lockKeyFor(repo)]
 
     fun isDirty(repo: RepoRef): Boolean = redis.sync().exists(valkeyConfig.dirtyKeyFor(repo)) > 0
 

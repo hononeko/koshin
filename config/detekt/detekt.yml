@@ -16,3 +16,5 @@ complexity:
     ignoreAnnotatedFunctions: ['Test']
   LongParameterList:
     allowedConstructorParameters: 12
+  LongMethod:
+    excludes: ['**/test/**']

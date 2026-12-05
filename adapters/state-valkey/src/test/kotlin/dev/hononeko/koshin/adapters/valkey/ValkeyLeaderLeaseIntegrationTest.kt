@@ -72,9 +72,9 @@ class ValkeyLeaderLeaseIntegrationTest {
         assertFalse(lease.acquireOrRenew("proxy-a", 400.milliseconds))
 
         lease.release("proxy-a")
-        assertNotNull(connection.sync().get(config.dispatcherLeaderKey()), "only the holder can release it")
+        assertNotNull(connection.sync()[config.dispatcherLeaderKey()], "only the holder can release it")
         lease.release("proxy-b")
-        assertNull(connection.sync().get(config.dispatcherLeaderKey()))
+        assertNull(connection.sync()[config.dispatcherLeaderKey()])
         assertTrue(lease.acquireOrRenew("proxy-a", 400.milliseconds))
     }
 

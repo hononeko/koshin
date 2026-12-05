@@ -95,7 +95,13 @@ class ProxyApplicationTest {
 
         val healthRes = client.get("/healthz")
         assertEquals(HttpStatusCode.OK, healthRes.status)
-        assertTrue(healthRes.bodyAsText().contains("\"status\":\"ok\""))
+        assertTrue(
+            healthRes.bodyAsText().contains(
+                """
+                "status":"ok"
+                """.trimIndent(),
+            ),
+        )
 
         val notReadyRes = client.get("/readyz")
         assertEquals(HttpStatusCode.ServiceUnavailable, notReadyRes.status)
@@ -103,7 +109,13 @@ class ProxyApplicationTest {
         ready = true
         val readyRes = client.get("/readyz")
         assertEquals(HttpStatusCode.OK, readyRes.status)
-        assertTrue(readyRes.bodyAsText().contains("\"status\":\"ready\""))
+        assertTrue(
+            readyRes.bodyAsText().contains(
+                """
+                "status":"ready"
+                """.trimIndent(),
+            ),
+        )
     }
 
     @Test
