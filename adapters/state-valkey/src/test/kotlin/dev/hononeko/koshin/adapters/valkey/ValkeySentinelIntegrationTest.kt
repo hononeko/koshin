@@ -30,11 +30,18 @@ class ValkeySentinelIntegrationTest {
             .withCommand(
                 "sh",
                 "-c",
-                "printf 'port 26379\\nsentinel resolve-hostnames yes\\nsentinel monitor mymaster valkey 6379 1\\n" +
-                    "user default off\\nuser sentinel on >$SENTINEL_PASSWORD ~* &* +@all\\n" +
-                    "sentinel sentinel-user sentinel\\nsentinel sentinel-pass $SENTINEL_PASSWORD\\n' " +
-                    "> /tmp/sentinel.conf && " +
-                    "exec valkey-sentinel /tmp/sentinel.conf",
+                """
+                cat <<'EOF' > /tmp/sentinel.conf
+                port 26379
+                sentinel resolve-hostnames yes
+                sentinel monitor mymaster valkey 6379 1
+                user default off
+                user sentinel on >$SENTINEL_PASSWORD ~* &* +@all
+                sentinel sentinel-user sentinel
+                sentinel sentinel-pass $SENTINEL_PASSWORD
+                EOF
+                exec valkey-sentinel /tmp/sentinel.conf
+                """.trimIndent(),
             )
             .waitingFor(Wait.forLogMessage(".*\\+monitor master mymaster.*", 1))
 
@@ -68,8 +75,8 @@ class ValkeySentinelIntegrationTest {
         val client = RedisClient.create(config.toRedisUri())
         try {
             client.connect().use { connection ->
-                connection.sync().set("koshin:sentinel-test", "ok")
-                assertEquals("ok", connection.sync().get("koshin:sentinel-test"))
+                connection.sync()["koshin:sentinel-test"] = "ok"
+                assertEquals("ok", connection.sync()["koshin:sentinel-test"])
             }
         } finally {
             client.shutdown()

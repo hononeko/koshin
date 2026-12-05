@@ -328,7 +328,12 @@ class GitHubAppTest {
 
         fun pem(type: String, der: ByteArray): String {
             val body = Base64.getMimeEncoder(64, "\n".toByteArray()).encodeToString(der)
-            return "-----BEGIN $type-----\n$body\n-----END $type-----\n"
+            return """
+                -----BEGIN $type-----
+                $body
+                -----END $type-----
+
+            """.trimIndent()
         }
     }
 }

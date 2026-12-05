@@ -17,8 +17,8 @@ class SecretRedactorTest {
             "ghp_abc and github_pat_11AB_cd" to "**redacted** and **redacted**",
             "PRIVATE-TOKEN: glpat-a1-B2_c3" to "PRIVATE-TOKEN: **redacted**",
             "remote x-access-token:v1.abc@github.com/o/r" to "remote x-access-token:**redacted**@github.com/o/r",
-            "'x-access-token:a' \"x-access-token:b\"" to
-                "'x-access-token:**redacted**' \"x-access-token:**redacted**\"",
+            """'x-access-token:a' "x-access-token:b"${'"'}""" to
+                """'x-access-token:**redacted**' "x-access-token:**redacted**"${'"'}""",
             "no secrets: ghs_ glpat x-access-token:" to "no secrets: ghs_ glpat x-access-token:",
         )
 

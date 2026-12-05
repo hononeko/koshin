@@ -62,7 +62,7 @@ class NatsObjectStoreRepoCacheUnitTest {
 
     @Test
     fun `restore downloads the object into Renovate's cache file`() = runBlocking {
-        val content = "{\"repository\":\"group/sub/project\"}".toByteArray()
+        val content = """{"repository":"group/sub/project"}""".toByteArray()
         every { store.getInfo(objectName) } returns info(content.size.toLong())
         every { store.get(objectName, any()) } answers {
             secondArg<OutputStream>().write(content)

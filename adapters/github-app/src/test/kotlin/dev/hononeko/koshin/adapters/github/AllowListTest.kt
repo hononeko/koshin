@@ -84,9 +84,11 @@ class AllowListTest {
         val key = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair().private
         val keyFile = dir.resolve("key.pem").apply {
             writeText(
-                "-----BEGIN PRIVATE KEY-----\n${Base64.getMimeEncoder().encodeToString(
-                    key.encoded,
-                )}\n-----END PRIVATE KEY-----\n",
+                """
+                    -----BEGIN PRIVATE KEY-----
+                    ${Base64.getMimeEncoder().encodeToString(key.encoded)}
+                    -----END PRIVATE KEY-----
+                """.trimIndent(),
             )
         }
         val engine = MockEngine { request ->

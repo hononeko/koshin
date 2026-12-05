@@ -50,7 +50,13 @@ class ProxyHttp2Test {
                 val firstResponse = client.send(request, HttpResponse.BodyHandlers.ofString())
                 assertEquals(200, firstResponse.statusCode())
                 assertEquals(HttpClient.Version.HTTP_2, firstResponse.version())
-                assertTrue(firstResponse.body().contains("\"status\":\"ok\""))
+                assertTrue(
+                    firstResponse.body().contains(
+                        """
+                        "status":"ok"
+                        """.trimIndent(),
+                    ),
+                )
 
                 // 2. Raw HTTP/1.1 Upgrade: h2c returns 101 Switching Protocols
                 Socket("127.0.0.1", port).use { socket ->
@@ -76,7 +82,9 @@ class ProxyHttp2Test {
                 // 3. Raw HTTP/2 prior-knowledge connection preface receives server HTTP/2 SETTINGS frame (type 0x04)
                 Socket("127.0.0.1", port).use { socket ->
                     socket.soTimeout = 5000
-                    val preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".toByteArray(Charsets.US_ASCII)
+                    val preface = listOf("PRI * HTTP/2.0", "", "SM", "", "")
+                        .joinToString("\r\n")
+                        .toByteArray(Charsets.US_ASCII)
                     val emptySettingsFrame = byteArrayOf(0, 0, 0, 4, 0, 0, 0, 0, 0)
                     socket.getOutputStream().write(preface)
                     socket.getOutputStream().write(emptySettingsFrame)

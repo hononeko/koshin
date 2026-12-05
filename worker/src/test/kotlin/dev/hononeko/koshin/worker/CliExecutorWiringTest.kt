@@ -53,7 +53,13 @@ class CliExecutorWiringTest {
         val key = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair().private
         val keyFile = dir.resolve("key.pem")
         val body = Base64.getMimeEncoder().encodeToString(key.encoded)
-        keyFile.writeText("-----BEGIN PRIVATE KEY-----\n$body\n-----END PRIVATE KEY-----\n")
+        val rawKey = """
+            -----BEGIN PRIVATE KEY-----
+            $body
+            -----END PRIVATE KEY-----
+
+        """.trimIndent()
+        keyFile.writeText(rawKey)
 
         GitHubApp(GitHubAppConfig("1234", keyFile)).use { app ->
             assertTrue(workerCredentials(WorkerSettings(), app).isConfigured(Platform.GITHUB))
