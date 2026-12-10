@@ -109,6 +109,26 @@ class WebhookEventFilterTest {
             }
         """.trimIndent()
         assertTrue(filter.evaluateGitHub("push", zeroShaPush) is WebhookDecision.Ignore)
+
+        val zeroSha256Push = """
+            {
+              "ref": "refs/heads/main",
+              "after": "0000000000000000000000000000000000000000000000000000000000000000",
+              "repository": { "full_name": "hononeko/koshin" },
+              "sender": { "login": "octocat", "type": "User" }
+            }
+        """.trimIndent()
+        assertTrue(filter.evaluateGitHub("push", zeroSha256Push) is WebhookDecision.Ignore)
+
+        val sha256Push = """
+            {
+              "ref": "refs/heads/main",
+              "after": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+              "repository": { "full_name": "hononeko/koshin", "default_branch": "main" },
+              "sender": { "login": "octocat", "type": "User" }
+            }
+        """.trimIndent()
+        assertEquals(WebhookDecision.Enqueue("hononeko/koshin"), filter.evaluateGitHub("push", sha256Push))
     }
 
     @Test
@@ -316,6 +336,28 @@ class WebhookEventFilterTest {
             }
         """.trimIndent()
         assertTrue(filter.evaluateGitLab("Push Hook", gitlabDeletePush) is WebhookDecision.Ignore)
+
+        val gitlabSha256DeletePush = """
+            {
+              "object_kind": "push",
+              "ref": "refs/heads/main",
+              "after": "0000000000000000000000000000000000000000000000000000000000000000",
+              "user_username": "developer",
+              "project": { "path_with_namespace": "gitlab-org/koshin", "default_branch": "main" }
+            }
+        """.trimIndent()
+        assertTrue(filter.evaluateGitLab("Push Hook", gitlabSha256DeletePush) is WebhookDecision.Ignore)
+
+        val gitlabSha256Push = """
+            {
+              "object_kind": "push",
+              "ref": "refs/heads/main",
+              "after": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+              "user_username": "developer",
+              "project": { "path_with_namespace": "gitlab-org/koshin", "default_branch": "main" }
+            }
+        """.trimIndent()
+        assertEquals(WebhookDecision.Enqueue("gitlab-org/koshin"), filter.evaluateGitLab("Push Hook", gitlabSha256Push))
 
         val gitlabNonDefaultBranch = """
             {

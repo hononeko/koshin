@@ -173,7 +173,7 @@ class WebhookEventFilter(
         val pusherName = (root["pusher"] as? JsonObject)?.stringField("name")
 
         return when {
-            deleted || after == ZERO_COMMIT_SHA -> WebhookDecision.Ignore("branch deletion push")
+            deleted || after in ZERO_COMMIT_SHAS -> WebhookDecision.Ignore("branch deletion push")
 
             ref == null -> WebhookDecision.Ignore("push missing ref")
 
@@ -260,7 +260,7 @@ class WebhookEventFilter(
         val username = extractGitLabUsername(root)
 
         return when {
-            after == ZERO_COMMIT_SHA -> WebhookDecision.Ignore("GitLab branch deletion push")
+            after in ZERO_COMMIT_SHAS -> WebhookDecision.Ignore("GitLab branch deletion push")
             ref == null -> WebhookDecision.Ignore("GitLab push missing ref")
             ref.startsWith(RENOVATE_BRANCH_REF_PREFIX) -> WebhookDecision.Ignore("GitLab renovate branch push ($ref)")
             ref != expectedRef -> WebhookDecision.Ignore("GitLab non-default branch push ($ref != $expectedRef)")
@@ -350,7 +350,9 @@ class WebhookEventFilter(
         private val GONE_ACTIONS = setOf("deleted", "suspend")
         private const val DEFAULT_BRANCH = "main"
         private const val RENOVATE_BRANCH_REF_PREFIX = "refs/heads/renovate/"
-        private const val ZERO_COMMIT_SHA = "0000000000000000000000000000000000000000"
+        private const val SHA1_HEX_LENGTH = 40
+        private const val SHA256_HEX_LENGTH = 64
+        private val ZERO_COMMIT_SHAS = setOf("0".repeat(SHA1_HEX_LENGTH), "0".repeat(SHA256_HEX_LENGTH))
         private const val DEPENDENCY_DASHBOARD_TITLE = "Dependency Dashboard"
         private const val CHECKBOX_MARKER_LENGTH = 6
         private val CHECKED_BOX_REGEX = Regex("""(?m)^\s*[-*]\s+\[[xX]]""")
