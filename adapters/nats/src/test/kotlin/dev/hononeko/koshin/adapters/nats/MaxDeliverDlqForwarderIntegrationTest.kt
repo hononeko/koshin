@@ -139,7 +139,7 @@ class MaxDeliverDlqForwarderIntegrationTest {
             .build()
 
         // 1. First advisory: fails deleteMessage after DLQ publish
-        runCatching { forwarder.handleAdvisory(advisoryMsg) }
+        val _ = runCatching { forwarder.handleAdvisory(advisoryMsg) }
 
         // The message is still in jobsStream
         assertEquals(1L, jsm.getStreamInfo(jobsStream).streamState.msgCount)

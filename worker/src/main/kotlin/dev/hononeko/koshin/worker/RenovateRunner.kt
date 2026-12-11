@@ -113,7 +113,7 @@ class RenovateRunner(
                 current = null
                 run.destroy()
                 // Stop the watcher before the next run: its kill would sweep that run too.
-                runCatching { channel.shutdownInput() }
+                val _ = runCatching { channel.shutdownInput() }
                 watcher.join()
             }
         }

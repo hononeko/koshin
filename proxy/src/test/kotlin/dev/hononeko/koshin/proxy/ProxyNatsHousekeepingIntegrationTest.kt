@@ -55,8 +55,8 @@ class ProxyNatsHousekeepingIntegrationTest {
     @AfterEach
     fun tearDown() {
         lifecycles.forEach { it.close() }
-        runCatching { jsm.deleteStream(config.jobsStreamName) }
-        runCatching { jsm.deleteStream(config.dlqStreamName) }
+        val _ = runCatching { jsm.deleteStream(config.jobsStreamName) }
+        val _ = runCatching { jsm.deleteStream(config.dlqStreamName) }
         connection.close()
     }
 
