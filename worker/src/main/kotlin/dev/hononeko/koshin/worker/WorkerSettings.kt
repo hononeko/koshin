@@ -52,7 +52,7 @@ data class WorkerSettings(
         require(!maxLifetime.isNegative() && maxLifetime.isFinite()) {
             "WORKER_MAX_LIFETIME_SECONDS must be >= 0: $maxLifetime"
         }
-        Regex(rateLimitLogPattern)
+        val _ = Regex(rateLimitLogPattern)
     }
 
     override fun toString(): String = "WorkerSettings(port=$port, http2Enabled=$http2Enabled, platforms=$platforms, " +

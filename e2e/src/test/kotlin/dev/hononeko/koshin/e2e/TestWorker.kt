@@ -136,7 +136,7 @@ class TestWorker(
         stall.end()
         cli.release()
         sigterm()
-        runCatching { baseDir.deleteRecursively() }
+        val _ = runCatching { baseDir.deleteRecursively() }
     }
 
     private companion object {

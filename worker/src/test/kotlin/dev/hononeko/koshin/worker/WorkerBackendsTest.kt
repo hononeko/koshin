@@ -1,6 +1,8 @@
 package dev.hononeko.koshin.worker
 
+import dev.hononeko.koshin.adapters.valkey.ValkeyConfig
 import dev.hononeko.koshin.core.ports.PlatformThrottlePort
+import io.lettuce.core.RedisConnectionException
 import io.mockk.mockk
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -9,6 +11,7 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertThrows
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -63,5 +66,11 @@ class WorkerBackendsTest {
         backends.close()
         assertEquals(listOf("nats", "valkey"), closed)
         assertFalse(backends.isReady())
+    }
+
+    @Test
+    fun `connectValkey fails to connect to an unreachable Valkey`() = runBlocking<Unit> {
+        val config = ValkeyConfig(valkeyUrl = "redis://127.0.0.1:1", commandTimeout = 1.seconds)
+        assertThrows<RedisConnectionException> { WorkerBackends.connectValkey(config) }
     }
 }

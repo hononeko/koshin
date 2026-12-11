@@ -24,7 +24,7 @@ class RunSlotConcurrencyIntegrationTest {
 
     @AfterEach
     fun tearDown() {
-        clusters.forEach { runCatching { it.close() } }
+        clusters.forEach { val _ = runCatching { it.close() } }
     }
 
     @Test

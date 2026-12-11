@@ -58,7 +58,9 @@ class NatsJobQueueConsumer(
     }
 
     private fun forget(scope: CredentialScope, sub: JetStreamSubscription) {
-        if (subscriptions.remove(scope, sub)) runCatching { sub.unsubscribe() }
+        if (subscriptions.remove(scope, sub)) {
+            val _ = runCatching { sub.unsubscribe() }
+        }
     }
 
     private fun parseDeliveryOrHandlePoisonPill(msg: Message, platform: Platform): NatsJobDelivery? {

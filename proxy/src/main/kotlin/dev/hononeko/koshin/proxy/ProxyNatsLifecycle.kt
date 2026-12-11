@@ -141,9 +141,9 @@ class ProxyNatsLifecycle(
         }
         bootstrapped.set(false)
         publisherRef.set(null)
-        housekeeping.getAndSet(null)?.let { runCatching { it.close() } }
+        val _ = housekeeping.getAndSet(null)?.let { runCatching { it.close() } }
         scope.cancel()
-        connectionRef.getAndSet(null)?.let { conn ->
+        val _ = connectionRef.getAndSet(null)?.let { conn ->
             runCatching { conn.close() }
         }
     }

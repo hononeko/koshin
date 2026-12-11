@@ -202,7 +202,7 @@ class WorkspaceCleanerTest {
         workspace.toFile().setWritable(false)
         try {
             // Fails unless the tests run as root
-            runCatching { cleaner.cleanup(githubRepo) }
+            val _ = runCatching { cleaner.cleanup(githubRepo) }
         } finally {
             workspace.toFile().setWritable(true)
         }

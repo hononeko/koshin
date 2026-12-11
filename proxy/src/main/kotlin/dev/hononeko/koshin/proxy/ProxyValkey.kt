@@ -127,7 +127,7 @@ class ProxyValkey(
 
     override fun close() {
         scope.cancel()
-        connection.getAndSet(null)?.let { runCatching { it.close() } }
+        val _ = connection.getAndSet(null)?.let { runCatching { it.close() } }
     }
 
     companion object {
@@ -145,11 +145,11 @@ class ProxyValkey(
                 val throttle = ValkeyPlatformThrottleAdapter(connection, config).apply { preloadScripts() }
                 val warmWorkers = ValkeyWarmWorkerAdapter(connection, config).apply { preloadScripts() }
                 return Connection(coordination, DispatchPorts(leader, throttle, warmWorkers)) {
-                    runCatching { connection.close() }
+                    val _ = runCatching { connection.close() }
                     client.shutdown()
                 }
             } catch (@Suppress("TooGenericExceptionCaught") e: Exception) {
-                runCatching { client.shutdown() }
+                val _ = runCatching { client.shutdown() }
                 throw e
             }
         }

@@ -139,9 +139,9 @@ class ProcessRenovateJobUseCase(
             )
         } catch (e: CancellationException) {
             withContext(NonCancellable) {
-                runCatching { coordinationPort.releaseLock(repo, lockToken, config.queuedTtl) }
-                runCatching { delivery.nack(Duration.ZERO) }
-                runCatching { throttlePort.releaseRunSlot(scope, lockToken) }
+                val _ = runCatching { coordinationPort.releaseLock(repo, lockToken, config.queuedTtl) }
+                val _ = runCatching { delivery.nack(Duration.ZERO) }
+                val _ = runCatching { throttlePort.releaseRunSlot(scope, lockToken) }
             }
             throw e
         } catch (@Suppress("TooGenericExceptionCaught", "SwallowedException") e: Exception) {
@@ -194,18 +194,18 @@ class ProcessRenovateJobUseCase(
             }
         } catch (@Suppress("SwallowedException") e: LostLockException) {
             withContext(NonCancellable) {
-                runCatching { coordinationPort.releaseLock(repo, lockToken, config.queuedTtl) }
+                val _ = runCatching { coordinationPort.releaseLock(repo, lockToken, config.queuedTtl) }
                 delivery.nack(Duration.ZERO)
             }
         } catch (e: CancellationException) {
             withContext(NonCancellable) {
-                runCatching { coordinationPort.releaseLock(repo, lockToken, config.queuedTtl) }
+                val _ = runCatching { coordinationPort.releaseLock(repo, lockToken, config.queuedTtl) }
                 delivery.nack(Duration.ZERO)
             }
             throw e
         } catch (@Suppress("TooGenericExceptionCaught", "SwallowedException") e: Exception) {
             withContext(NonCancellable) {
-                runCatching { coordinationPort.releaseLock(repo, lockToken, config.queuedTtl) }
+                val _ = runCatching { coordinationPort.releaseLock(repo, lockToken, config.queuedTtl) }
                 delivery.nack(computeBackoffDelay(delivery.deliveryAttempt))
             }
         } finally {
@@ -214,7 +214,7 @@ class ProcessRenovateJobUseCase(
                 try {
                     throttlePort.releaseRunSlot(scope, lockToken)
                 } finally {
-                    runCatching { workspaceCleaner.cleanup(repo) }
+                    val _ = runCatching { workspaceCleaner.cleanup(repo) }
                 }
             }
         }

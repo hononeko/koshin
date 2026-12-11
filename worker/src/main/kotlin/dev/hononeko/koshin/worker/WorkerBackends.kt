@@ -144,8 +144,8 @@ class WorkerBackends(
     override fun close() {
         runBlocking { initJob?.cancelAndJoin() }
         ready.cancel()
-        nats.getAndSet(null)?.let { runCatching { it.close() } }
-        valkey.getAndSet(null)?.let { runCatching { it.close() } }
+        val _ = nats.getAndSet(null)?.let { runCatching { it.close() } }
+        val _ = valkey.getAndSet(null)?.let { runCatching { it.close() } }
     }
 
     companion object {
@@ -189,12 +189,12 @@ class WorkerBackends(
                     repoCache = cacheRef.get() ?: NoOpRepoCache,
                 ) {
                     reconnectScope.cancel()
-                    runCatching { consumer.close() }
+                    val _ = runCatching { consumer.close() }
                     connection.close()
                 }
             } catch (@Suppress("TooGenericExceptionCaught") e: Exception) {
                 reconnectScope.cancel()
-                runCatching { connection.close() }
+                val _ = runCatching { connection.close() }
                 throw e
             }
         }
@@ -216,11 +216,11 @@ class WorkerBackends(
                 warmWorkers.preloadScripts()
                 val health = ValkeyConnectionHealth(connection, pingTimeout = config.commandTimeout)
                 return ValkeyBackend(coordination, throttle, health::ping, warmWorkers) {
-                    runCatching { connection.close() }
+                    val _ = runCatching { connection.close() }
                     client.shutdown()
                 }
             } catch (@Suppress("TooGenericExceptionCaught") e: Exception) {
-                runCatching { client.shutdown() }
+                val _ = runCatching { client.shutdown() }
                 throw e
             }
         }

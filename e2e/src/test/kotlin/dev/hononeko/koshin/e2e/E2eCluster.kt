@@ -208,11 +208,11 @@ class E2eCluster(
     }
 
     override fun close() {
-        workers.forEach { runCatching { it.close() } }
-        proxy?.let { runCatching { it.close() } }
-        runCatching { redis.close() }
-        runCatching { redisClient.shutdown() }
-        runCatching { nats.close() }
+        workers.forEach { val _ = runCatching { it.close() } }
+        val _ = proxy?.let { runCatching { it.close() } }
+        val _ = runCatching { redis.close() }
+        val _ = runCatching { redisClient.shutdown() }
+        val _ = runCatching { nats.close() }
     }
 
     companion object {
