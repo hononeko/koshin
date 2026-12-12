@@ -394,7 +394,7 @@ sweeper:
     # -- Sweeper image (any image with curl)
     repository: docker.io/curlimages/curl
     # -- Sweeper image tag
-    tag: "8.23.0"
+    tag: "8.24.0"
   # -- Sweeper resources
   resources:
     requests:
