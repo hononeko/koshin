@@ -31,6 +31,29 @@
       ],
       "depNameTemplate": "ghcr.io/renovatebot/renovate",
       "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "Keep sweeper.image.tag in charts/koshin/README.md in sync with values.yaml",
+      "managerFilePatterns": [
+        "/^charts/koshin/README\\.md$/"
+      ],
+      "matchStrings": [
+        "\\| sweeper\\.image\\.tag \\| string \\| `\"(?<currentValue>[^\"]+)\"` \\|"
+      ],
+      "depNameTemplate": "docker.io/curlimages/curl",
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "Keep Helm chart dependency versions in charts/koshin/README.md in sync with Chart.yaml",
+      "managerFilePatterns": [
+        "/^charts/koshin/README\\.md$/"
+      ],
+      "matchStrings": [
+        "\\| (?<registryUrl>https://[^\\s|]+) \\| (?:[^|\\s(]+\\()?(?<depName>[^|\\s()]+)\\)? \\| (?<currentValue>[^\\s|]+) \\|"
+      ],
+      "datasourceTemplate": "helm"
     }
   ],
   "packageRules": [
@@ -104,6 +127,19 @@
         "helm-values",
         "helmv3",
         "helmfile"
+      ],
+      "matchPackageNames": [
+        "!ghcr.io/renovatebot/renovate"
+      ],
+      "groupName": "Helm"
+    },
+    {
+      "description": "Group Helm chart README updates with Helm chart dependencies",
+      "matchManagers": [
+        "custom.regex"
+      ],
+      "matchFileNames": [
+        "charts/koshin/README.md"
       ],
       "matchPackageNames": [
         "!ghcr.io/renovatebot/renovate"
