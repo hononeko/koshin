@@ -320,8 +320,8 @@ Kubernetes: `>=1.30.0-0`
 | Repository | Name | Version |
 |------------|------|---------|
 | https://nats-io.github.io/k8s/helm/charts/ | nats | 2.15.3 |
-| https://valkey.io/valkey-helm/ | valkey | 1.1.0 |
-| https://valkey.io/valkey-helm/ | valkey-cache(valkey) | 1.1.0 |
+| https://valkey.io/valkey-helm/ | valkey | 1.1.1 |
+| https://valkey.io/valkey-helm/ | valkey-cache(valkey) | 1.1.1 |
 
 ## Values
 
@@ -445,7 +445,7 @@ Kubernetes: `>=1.30.0-0`
 | renovateEncryption.publicKeyKey | string | `"public.asc"` | Key of the public key in `existingSecret`, mounted into the proxy only (`RENOVATE_PUBLIC_KEY_PATH`). The ingress and the HTTPRoute route `/api/v1/encryption-key` to it. |
 | sweeper.enabled | bool | `true` | Schedule a run of every discovered repository on `schedule`. Needs `INTERNAL_TRIGGER_TOKEN`; without one the CronJob isn't rendered. |
 | sweeper.image.repository | string | `"docker.io/curlimages/curl"` | Sweeper image (any image with curl) |
-| sweeper.image.tag | string | `"8.23.0"` | Sweeper image tag |
+| sweeper.image.tag | string | `"8.24.0"` | Sweeper image tag |
 | sweeper.resources | object | `{"limits":{"memory":"64Mi"},"requests":{"cpu":"10m","memory":"16Mi"}}` | Sweeper resources |
 | sweeper.schedule | string | `"0 */6 * * *"` | Cron schedule |
 | tests.jobProcessing.enabled | bool | `false` | `helm test` also triggers a Renovate run of `repository` and waits until a worker acknowledges it, and with `worker.autoscaling` checks the burst workers: one starts and exits again with `minReplicas: 0`, none starts with `minReplicas: 1`. Off by default because it starts a real run; needs `INTERNAL_TRIGGER_TOKEN` and the `nats` subchart. |
