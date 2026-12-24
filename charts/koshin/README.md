@@ -319,7 +319,7 @@ Kubernetes: `>=1.30.0-0`
 
 | Repository | Name | Version |
 |------------|------|---------|
-| https://nats-io.github.io/k8s/helm/charts/ | nats | 2.15.3 |
+| https://nats-io.github.io/k8s/helm/charts/ | nats | 2.15.4 |
 | https://valkey.io/valkey-helm/ | valkey | 1.1.1 |
 | https://valkey.io/valkey-helm/ | valkey-cache(valkey) | 1.1.1 |
 
