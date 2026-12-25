@@ -45,6 +45,11 @@ class WorkerDaemon(
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private var job: Job? = null
 
+    /** Non-zero when a burst worker gave up due to connect timeout or continuous errors without a clean idle poll. */
+    @Volatile
+    var exitCode: Int = 0
+        private set
+
     init {
         require(!idleTimeout.isNegative()) { "idleTimeout cannot be negative: $idleTimeout" }
         require(!maxLifetime.isNegative()) { "maxLifetime cannot be negative: $maxLifetime" }
@@ -65,7 +70,11 @@ class WorkerDaemon(
     /** Returns once the daemon finishes on its own; cancelled by [stop]. */
     private suspend fun loop() {
         val startedAt = timeSource.markNow()
-        val useCase = connect() ?: return
+        val useCase = connect()
+        if (useCase == null) {
+            exitCode = 1
+            return
+        }
         logger.info(
             "Worker daemon polling platforms {} (idle timeout {}, max lifetime {})",
             platforms,
@@ -73,8 +82,26 @@ class WorkerDaemon(
             maxLifetime.takeIf { it.isPositive() } ?: "none",
         )
         var idleSince = timeSource.markNow()
+        var sawHealthyPoll = false
+        var sawErrors = false
         while (currentCoroutineContext().isActive && !isDone(startedAt, idleSince)) {
-            if (runIteration(useCase)) idleSince = timeSource.markNow()
+            when (runIteration(useCase)) {
+                IterationOutcome.PROCESSED -> {
+                    sawHealthyPoll = true
+                    idleSince = timeSource.markNow()
+                }
+
+                IterationOutcome.IDLE -> {
+                    sawHealthyPoll = true
+                }
+
+                IterationOutcome.FAILED -> {
+                    sawErrors = true
+                }
+            }
+        }
+        if (sawErrors && !sawHealthyPoll && currentCoroutineContext().isActive) {
+            exitCode = 1
         }
     }
 
@@ -93,28 +120,33 @@ class WorkerDaemon(
         else -> false
     }
 
-    /** Waiting for NATS and Valkey counts as idle: a burst worker that can't reach them gives up (`null`). */
+    /** Waiting for NATS and Valkey counts against idle/maxLifetime: a burst worker that can't reach them gives up. */
     private suspend fun connect(): ProcessRenovateJobUseCase? {
-        if (!idleTimeout.isPositive()) return awaitUseCase()
-        val useCase = withTimeoutOrNull(idleTimeout) { awaitUseCase() }
-        if (useCase == null) logger.warn("Not connected within {}; exiting", idleTimeout)
+        val limit = listOf(idleTimeout, maxLifetime).filter { it.isPositive() }.minOrNull() ?: return awaitUseCase()
+        val useCase = withTimeoutOrNull(limit) { awaitUseCase() }
+        if (useCase == null) logger.warn("Not connected within {}; exiting", limit)
         return useCase
     }
 
-    /** Whether it processed a job; waits a little before returning false. A failure isn't a job. */
-    private suspend fun runIteration(useCase: ProcessRenovateJobUseCase): Boolean {
-        try {
-            if (useCase.processNext(platforms)) return true
+    private enum class IterationOutcome { PROCESSED, IDLE, FAILED }
+
+    /** Whether it processed a job; waits a little before returning. A failure isn't a healthy idle poll. */
+    private suspend fun runIteration(useCase: ProcessRenovateJobUseCase): IterationOutcome = try {
+        if (useCase.processNext(platforms)) {
+            IterationOutcome.PROCESSED
+        } else {
             delay(idleDelay)
-        } catch (e: CancellationException) {
-            currentCoroutineContext().ensureActive()
-            logger.warn("Job loop iteration was cancelled internally; retrying in {}", errorDelay, e)
-            delay(errorDelay)
-        } catch (@Suppress("TooGenericExceptionCaught") e: Exception) {
-            logger.error("Job loop iteration failed; retrying in {}", errorDelay, e)
-            delay(errorDelay)
+            IterationOutcome.IDLE
         }
-        return false
+    } catch (e: CancellationException) {
+        currentCoroutineContext().ensureActive()
+        logger.warn("Job loop iteration was cancelled internally; retrying in {}", errorDelay, e)
+        delay(errorDelay)
+        IterationOutcome.FAILED
+    } catch (@Suppress("TooGenericExceptionCaught") e: Exception) {
+        logger.error("Job loop iteration failed; retrying in {}", errorDelay, e)
+        delay(errorDelay)
+        IterationOutcome.FAILED
     }
 
     /**
@@ -134,6 +166,6 @@ class WorkerDaemon(
     }
 
     companion object {
-        val DEFAULT_STOP_TIMEOUT: Duration = 20.seconds
+        val DEFAULT_STOP_TIMEOUT: Duration = 25.seconds
     }
 }

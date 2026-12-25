@@ -127,6 +127,7 @@ class WorkerDaemonTest {
 
         assertTrue(finished.await(5, TimeUnit.SECONDS))
         assertEquals(3, processed.get())
+        assertEquals(0, daemon.exitCode)
         assertTrue(daemon.stop())
     }
 
@@ -163,6 +164,7 @@ class WorkerDaemonTest {
         daemon.start()
 
         assertTrue(finished.await(5, TimeUnit.SECONDS))
+        assertEquals(1, daemon.exitCode, "error-only exit must report failure")
     }
 
     @Test
@@ -215,6 +217,7 @@ class WorkerDaemonTest {
         daemon.start()
 
         assertTrue(finished.await(5, TimeUnit.SECONDS))
+        assertEquals(1, daemon.exitCode, "connection timeout must report failure")
     }
 
     @Test

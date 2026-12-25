@@ -1,7 +1,6 @@
 package dev.hononeko.koshin.worker
 
 import dev.hononeko.koshin.adapters.valkey.PlatformThrottleConfig
-import dev.hononeko.koshin.adapters.valkey.ValkeyConfig
 import dev.hononeko.koshin.core.model.Platform
 import dev.hononeko.koshin.core.usecase.WorkerConfig
 import java.nio.file.Path
@@ -79,7 +78,7 @@ data class WorkerSettings(
         }
 
         private fun fromEnv(env: Map<String, String>, baseDir: Path) = WorkerSettings(
-            port = env.long("PORT")?.toInt() ?: DEFAULT_PORT,
+            port = env.int("PORT") ?: DEFAULT_PORT,
             http2Enabled = env.boolean("HTTP2_ENABLED") ?: DEFAULT_HTTP2_ENABLED,
             platforms = parsePlatforms(env["PLATFORMS"]),
             natsUrl = env.nonBlank("NATS_URL") ?: DEFAULT_NATS_URL,
@@ -90,7 +89,8 @@ data class WorkerSettings(
             renovateBinarySource = env.nonBlank("RENOVATE_BINARY_SOURCE")
                 ?: env.nonBlank("RENOVATE_BINARYSOURCE")
                 ?: DEFAULT_RENOVATE_BINARY_SOURCE,
-            renovateRedisUrl = env.nonBlank("RENOVATE_REDIS_URL") ?: renovateRedisFallback(env.nonBlank("VALKEY_URL")),
+            // Never fall back to coordination VALKEY_URL (which may carry credentials and holds locks/throttles).
+            renovateRedisUrl = env.nonBlank("RENOVATE_REDIS_URL"),
             runnerSocket = env.nonBlank("RUNNER_SOCKET")?.let { Path(it) },
             githubToken = env.nonBlank("GITHUB_TOKEN"),
             githubEndpoint = env.nonBlank("GITHUB_API_URL"),
@@ -102,7 +102,7 @@ data class WorkerSettings(
             throttle = throttleFromEnv(env),
             requestLimits = RenovateRequestLimits(
                 maxRequestsPerSecond = env.double("RENOVATE_MAX_REQUESTS_PER_SECOND"),
-                concurrentRequestLimit = env.long("RENOVATE_CONCURRENT_REQUEST_LIMIT")?.toInt(),
+                concurrentRequestLimit = env.int("RENOVATE_CONCURRENT_REQUEST_LIMIT"),
             ),
             rateLimitLogPattern = env.nonBlank("RATE_LIMIT_LOG_PATTERN") ?: RateLimitDetector.DEFAULT_ABORT_PATTERN,
             repoCache = RepoCacheSettings.fromEnv(env),
@@ -113,9 +113,9 @@ data class WorkerSettings(
             return PlatformThrottleConfig(
                 // The per-platform cap of earlier versions is the per-credential one now
                 maxRunsPerCredential = (
-                    env.long("MAX_CONCURRENT_RUNS_PER_CREDENTIAL") ?: env.long("MAX_CONCURRENT_RUNS_PER_PLATFORM")
-                    )?.toInt() ?: defaults.maxRunsPerCredential,
-                maxRunsGlobal = env.long("MAX_CONCURRENT_RUNS_GLOBAL")?.toInt() ?: defaults.maxRunsGlobal,
+                    env.int("MAX_CONCURRENT_RUNS_PER_CREDENTIAL") ?: env.int("MAX_CONCURRENT_RUNS_PER_PLATFORM")
+                    ) ?: defaults.maxRunsPerCredential,
+                maxRunsGlobal = env.int("MAX_CONCURRENT_RUNS_GLOBAL") ?: defaults.maxRunsGlobal,
                 backoffBase = env.long("RATE_LIMIT_BACKOFF_BASE_SECONDS")?.seconds ?: defaults.backoffBase,
                 backoffMax = env.long("RATE_LIMIT_BACKOFF_MAX_SECONDS")?.seconds ?: defaults.backoffMax,
             )
@@ -132,7 +132,7 @@ data class WorkerSettings(
                 heartbeatInterval = env.long("HEARTBEAT_INTERVAL_SECONDS")?.seconds ?: defaults.heartbeatInterval,
                 lockCollisionRetryDelay = env.long("LOCK_COLLISION_RETRY_SECONDS")?.seconds
                     ?: defaults.lockCollisionRetryDelay,
-                maxRateLimitRequeues = env.long("MAX_RATE_LIMIT_REQUEUES")?.toInt() ?: defaults.maxRateLimitRequeues,
+                maxRateLimitRequeues = env.int("MAX_RATE_LIMIT_REQUEUES") ?: defaults.maxRateLimitRequeues,
             )
         }
 
@@ -152,12 +152,5 @@ data class WorkerSettings(
         private fun String?.redacted(): String = if (this == null) "null" else "***"
 
         private fun String.withoutUserInfo(): String = replace(Regex("(?<=://)[^@/]+@"), "***@")
-
-        /** Renovate can't use a `redis-sentinel://` URL, so only plain Valkey URLs double as the package cache. */
-        private fun renovateRedisFallback(valkeyUrl: String?): String? = when {
-            valkeyUrl == null -> ValkeyConfig.DEFAULT_VALKEY_URL
-            valkeyUrl.startsWith("redis://") || valkeyUrl.startsWith("rediss://") -> valkeyUrl
-            else -> null
-        }
     }
 }

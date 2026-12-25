@@ -41,6 +41,8 @@ class RenovateRunner(
     private val ownEnv: Map<String, String> = System.getenv(),
 ) : AutoCloseable {
 
+    private val stateLock = Any()
+
     @Volatile
     private var server: ServerSocketChannel? = null
 
@@ -52,7 +54,10 @@ class RenovateRunner(
 
     /** Serves runs until [close]. */
     fun serve() {
-        bind()
+        synchronized(stateLock) {
+            if (closed) return
+            bind()
+        }
         while (!closed) {
             val channel = try {
                 checkNotNull(server).accept()
@@ -66,9 +71,16 @@ class RenovateRunner(
 
     /** Stops serving and kills the run in progress. */
     override fun close() {
-        closed = true
-        server?.close()
-        current?.let { runBlocking { it.destroy() } }
+        val activeRun: RenovateRun?
+        val activeServer: ServerSocketChannel?
+        synchronized(stateLock) {
+            closed = true
+            activeServer = server
+            server = null
+            activeRun = current
+        }
+        val _ = runCatching { activeServer?.close() }
+        activeRun?.let { runBlocking { it.destroy() } }
     }
 
     private fun bind() {
@@ -83,16 +95,7 @@ class RenovateRunner(
         val input = Channels.newInputStream(channel).bufferedReader()
         val replies = Replies(Channels.newOutputStream(channel))
         val request = readRequest(input, replies) ?: return
-        val run = try {
-            launcher.launch(request.command, runEnvironment(request.env), Path(request.directory)) { stream, line ->
-                replies.send(RunnerMessage.Output(stream, line))
-            }
-        } catch (e: IOException) {
-            logger.warn("Could not start {}", request.command.first(), e)
-            replies.send(RunnerMessage.Failed(e.message ?: e.javaClass.simpleName))
-            return
-        }
-        current = run
+        val run = launchAndRegister(request, replies) ?: return
         val command = request.command.joinToString(" ")
         logger.info("Started {}", command)
 
@@ -110,7 +113,9 @@ class RenovateRunner(
             run.awaitExit()
         } finally {
             withContext(NonCancellable) {
-                current = null
+                synchronized(stateLock) {
+                    if (current === run) current = null
+                }
                 run.destroy()
                 // Stop the watcher before the next run: its kill would sweep that run too.
                 val _ = runCatching { channel.shutdownInput() }
@@ -119,11 +124,39 @@ class RenovateRunner(
         }
         logger.info("{} exited with code {}", command, code)
         // Before replying: a process from this run may have replaced the socket while it ran.
-        if (!closed) {
-            server?.close()
-            bind()
+        synchronized(stateLock) {
+            if (!closed) {
+                val _ = runCatching { server?.close() }
+                bind()
+            }
         }
         replies.send(RunnerMessage.Exited(code))
+    }
+
+    private suspend fun launchAndRegister(request: RunRequest, replies: Replies): RenovateRun? {
+        val env = runEnvironment(request.env)
+        env["TMPDIR"]?.takeIf { it.isNotBlank() }?.let { val _ = runCatching { Path(it).createDirectories() } }
+        val run = try {
+            launcher.launch(request.command, env, Path(request.directory)) { stream, line ->
+                replies.send(RunnerMessage.Output(stream, line))
+            }
+        } catch (e: IOException) {
+            logger.warn("Could not start {}", request.command.first(), e)
+            replies.send(RunnerMessage.Failed(e.message ?: e.javaClass.simpleName))
+            return null
+        }
+        val registered = synchronized(stateLock) {
+            if (closed) {
+                false
+            } else {
+                current = run
+                true
+            }
+        }
+        if (!registered) {
+            withContext(NonCancellable) { run.destroy() }
+        }
+        return run.takeIf { registered }
     }
 
     // Never a raw private key, from either side: Renovate reads the keys from files. A `github.com` token only
@@ -188,6 +221,10 @@ class RenovateRunner(
             "LC_ALL",
             "JAVA_HOME",
             "JAVA_VERSION",
+            "JAVA_TOOL_OPTIONS",
+            "_JAVA_OPTIONS",
+            "JDK_JAVA_OPTIONS",
+            "TMPDIR",
             "KOSHIN_JAVA_OPTS",
         )
     }

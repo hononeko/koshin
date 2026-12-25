@@ -26,8 +26,9 @@ import kotlin.time.Duration.Companion.seconds
 class WarmPresence(
     private val interval: Duration,
     private val ttl: Duration,
-    private val workerId: String = UUID.randomUUID().toString(),
+    private val workerId: String = defaultWorkerId(),
     dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val isHealthy: suspend () -> Boolean = { true },
     private val awaitPort: suspend () -> WarmWorkerPort,
 ) {
     private val logger = LoggerFactory.getLogger(WarmPresence::class.java)
@@ -49,7 +50,11 @@ class WarmPresence(
             logger.info("Keeping warm-worker lease {} (renewed every {}, for {})", workerId, interval, ttl)
             while (isActive) {
                 try {
-                    leases.renew(workerId, ttl)
+                    if (isHealthy()) {
+                        leases.renew(workerId, ttl)
+                    } else {
+                        logger.debug("Skipping warm-worker lease renewal for {}: worker not healthy", workerId)
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (@Suppress("TooGenericExceptionCaught") e: Exception) {
@@ -64,20 +69,24 @@ class WarmPresence(
     fun stop(timeout: Duration = DEFAULT_STOP_TIMEOUT) {
         val current = synchronized(this) { job } ?: return
         runBlocking {
-            current.cancelAndJoin()
-            // Not connected yet: there's no lease
-            val leases = port ?: return@runBlocking
-            try {
-                withTimeoutOrNull(timeout) { leases.remove(workerId) }
-                    ?: logger.warn("Timed out dropping warm-worker lease {}", workerId)
-            } catch (@Suppress("TooGenericExceptionCaught") e: Exception) {
-                logger.warn("Could not drop warm-worker lease {}; it expires after {}", workerId, ttl, e)
-            }
+            withTimeoutOrNull(timeout) {
+                current.cancelAndJoin()
+                // Not connected yet: there's no lease
+                val leases = port ?: return@withTimeoutOrNull
+                try {
+                    leases.remove(workerId)
+                } catch (@Suppress("TooGenericExceptionCaught") e: Exception) {
+                    logger.warn("Could not drop warm-worker lease {}; it expires after {}", workerId, ttl, e)
+                }
+            } ?: logger.warn("Timed out stopping warm-worker lease {}", workerId)
         }
         scope.cancel()
     }
 
     companion object {
         val DEFAULT_STOP_TIMEOUT: Duration = 2.seconds
+
+        private fun defaultWorkerId(): String =
+            System.getenv("HOSTNAME")?.trim()?.takeIf { it.isNotEmpty() } ?: UUID.randomUUID().toString()
     }
 }
