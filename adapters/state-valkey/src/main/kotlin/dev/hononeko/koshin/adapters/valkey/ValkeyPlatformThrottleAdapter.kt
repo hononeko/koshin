@@ -95,8 +95,17 @@ class ValkeyPlatformThrottleAdapter(
     override suspend fun extendRunSlot(scope: CredentialScope, token: String, ttl: Duration): Boolean {
         require(token.isNotBlank()) { "token cannot be blank" }
         val millis = ttl.toLeaseMillis()
-        return extend(config.throttleKeyFor(scope, SLOTS), token, millis) &&
-            extend(config.globalSlotsKey(), token, millis)
+        val scopeKey = config.throttleKeyFor(scope, SLOTS)
+        return when {
+            !extend(scopeKey, token, millis) -> false
+
+            !extend(config.globalSlotsKey(), token, millis) -> {
+                withContext(NonCancellable) { val _ = runCatching { commands.zrem(scopeKey, token) } }
+                false
+            }
+
+            else -> true
+        }
     }
 
     private suspend fun extend(key: String, token: String, millis: String): Boolean =
@@ -179,13 +188,18 @@ class ValkeyPlatformThrottleAdapter(
         val REGISTER_RATE_LIMIT_SCRIPT =
             """
             local n = tonumber(redis.call('GET', KEYS[2]) or '0')
-            local ttl = tonumber(ARGV[1])
+            local retryAfter = tonumber(ARGV[1])
+            local maxBackoff = tonumber(ARGV[3])
+            local ttl = retryAfter
             if ttl < 0 then
-              local backoff = math.min(tonumber(ARGV[2]) * 2 ^ math.min(n, 32), tonumber(ARGV[3]))
-              ttl = math.max(math.floor(backoff * tonumber(ARGV[4])), 1)
+              local backoff = math.min(tonumber(ARGV[2]) * 2 ^ math.min(n, 32), maxBackoff)
+              ttl = math.min(math.max(math.floor(backoff * tonumber(ARGV[4])), 1), maxBackoff)
             end
-            redis.call('INCR', KEYS[2])
             local remaining = redis.call('PTTL', KEYS[1])
+            if retryAfter < 0 and remaining <= 0 then
+              redis.call('INCR', KEYS[2])
+              redis.call('PEXPIRE', KEYS[2], math.max(ttl * 2, maxBackoff * 2))
+            end
             if remaining >= ttl then return remaining end
             redis.call('SET', KEYS[1], '1', 'PX', ttl)
             return ttl

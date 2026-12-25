@@ -232,7 +232,13 @@ class ValkeyPlatformThrottleIntegrationTest {
         assertNull(throttle.cooldownRemaining(github))
         assertTrue(throttle.tryAcquireRunSlot(inst222, "a", 10.seconds))
         assertTrue(throttle.tryAcquireRunSlot(gitlab, "b", 10.seconds))
+        // Explicit Retry-After does not bump unknown-retry exponential backoff_n
+        assertEquals(0L, connection.sync().exists(config.throttleKeyFor(inst111, "backoff_n")))
+
+        connection.sync().del(config.throttleKeyFor(inst111, "cooldown"))
+        throttle.registerRateLimit(inst111, null)
         assertEquals(1L, connection.sync().exists(config.throttleKeyFor(inst111, "backoff_n")))
+        assertTrue(connection.sync().pttl(config.throttleKeyFor(inst111, "backoff_n")) > 0L)
         assertEquals(0L, connection.sync().exists(config.throttleKeyFor(inst222, "backoff_n")))
     }
 

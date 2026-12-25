@@ -12,6 +12,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.slf4j.LoggerFactory
+import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
@@ -19,7 +20,6 @@ import kotlin.io.path.createDirectories
 import kotlin.io.path.createTempFile
 import kotlin.io.path.deleteIfExists
 import kotlin.io.path.exists
-import kotlin.io.path.inputStream
 import kotlin.io.path.isRegularFile
 import kotlin.io.path.isSymbolicLink
 import kotlin.io.path.moveTo
@@ -55,6 +55,7 @@ class NatsObjectStoreRepoCache(
             .description("Renovate repository caches (koshin)")
             .storageType(config.storageType)
             .replicas(config.replicas)
+            .compression(true)
             .apply {
                 config.maxBytes?.let { maxBucketSize(it) }
                 config.ttl?.let { ttl(it.toJavaDuration()) }
@@ -109,6 +110,16 @@ class NatsObjectStoreRepoCache(
                     .log("No shared repo cache for {}; running cold", repo)
                 return@withContext false
             }
+            if (info.size > config.maxObjectBytes) {
+                logger.atWarn().addKeyValue("repo", repo.toString()).addKeyValue("bytes", info.size)
+                    .log(
+                        "Skipping shared repo cache restore for {} ({} bytes exceeds {} byte limit)",
+                        repo,
+                        info.size,
+                        config.maxObjectBytes,
+                    )
+                return@withContext false
+            }
             target.parent.createDirectories()
             // Download beside the target and rename, so Renovate never sees a partial file.
             val partial = createTempFile(target.parent, ".koshin-", ".part")
@@ -140,9 +151,22 @@ class NatsObjectStoreRepoCache(
                 logger.debug("Renovate wrote no repo cache for {}; nothing to persist", repo)
                 return@withContext
             }
+            val size = Files.size(source)
+            if (size > config.maxObjectBytes) {
+                logger.atWarn().addKeyValue("repo", repo.toString()).addKeyValue("bytes", size)
+                    .log(
+                        "Skipping shared repo cache persist for {} ({} bytes exceeds {} byte limit)",
+                        repo,
+                        size,
+                        config.maxObjectBytes,
+                    )
+                return@withContext
+            }
             val store = connection.objectStore(config.bucket)
             val name = objectName(repo, scope)
-            val info = source.inputStream().use { store.put(ObjectMeta.objectName(name), it) }
+            val info = Files.newInputStream(source, LinkOption.NOFOLLOW_LINKS).use {
+                store.put(ObjectMeta.objectName(name), it)
+            }
             logger.atInfo().addKeyValue("repo", repo.toString()).addKeyValue("cache", "persisted")
                 .addKeyValue("bytes", info.size).addKeyValue("durationMs", started.elapsedNow().inWholeMilliseconds)
                 .log("Persisted repo cache for {} ({} bytes)", repo, info.size)

@@ -61,8 +61,12 @@ data class NatsConfig(
     init {
         require(jobsStreamName.isNotBlank()) { "jobsStreamName cannot be blank" }
         require(dlqStreamName.isNotBlank()) { "dlqStreamName cannot be blank" }
-        require(jobsSubjectPrefix.isNotBlank()) { "jobsSubjectPrefix cannot be blank" }
-        require(dlqSubjectPrefix.isNotBlank()) { "dlqSubjectPrefix cannot be blank" }
+        require(jobsSubjectPrefix.isNotBlank() && isValidSubjectPrefix(jobsSubjectPrefix)) {
+            "jobsSubjectPrefix must be a valid NATS subject prefix: '$jobsSubjectPrefix'"
+        }
+        require(dlqSubjectPrefix.isNotBlank() && isValidSubjectPrefix(dlqSubjectPrefix)) {
+            "dlqSubjectPrefix must be a valid NATS subject prefix: '$dlqSubjectPrefix'"
+        }
         require(replicas >= 1) { "replicas must be at least 1" }
         require(maxDeliver >= 1) { "maxDeliver must be at least 1" }
         require(ackWait.isPositive()) { "ackWait must be positive" }
@@ -72,7 +76,9 @@ data class NatsConfig(
             "dlqDuplicateWindow must be positive and at most dlqMaxAge"
         }
         require(dlqForwarderQueueGroup.isNotBlank()) { "dlqForwarderQueueGroup cannot be blank" }
-        require(consumerPrefix.isNotBlank()) { "consumerPrefix cannot be blank" }
+        require(consumerPrefix.isNotBlank() && isValidConsumerPrefix(consumerPrefix)) {
+            "consumerPrefix cannot contain whitespace or NATS wildcards: '$consumerPrefix'"
+        }
         require(!exhaustedSweepInterval.isNegative()) { "exhaustedSweepInterval cannot be negative" }
         require(!consumerIdleTtl.isNegative()) { "consumerIdleTtl cannot be negative" }
     }
@@ -132,5 +138,13 @@ data class NatsConfig(
         private fun parseEnvStorageType(raw: String?): StorageType = raw?.let {
             requireNotNull(StorageType.get(it)) { "Invalid NATS_STORAGE_TYPE: '$it'" }
         } ?: StorageType.File
+
+        private fun isValidSubjectPrefix(prefix: String): Boolean = !prefix.startsWith('.') &&
+            !prefix.endsWith('.') &&
+            !prefix.contains("..") &&
+            prefix.none { it.isWhitespace() || it == '*' || it == '>' }
+
+        private fun isValidConsumerPrefix(prefix: String): Boolean =
+            prefix.none { it.isWhitespace() || it == '*' || it == '>' || it == '.' }
     }
 }

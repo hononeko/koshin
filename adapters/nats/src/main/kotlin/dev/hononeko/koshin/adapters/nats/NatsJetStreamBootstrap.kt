@@ -60,7 +60,15 @@ class NatsJetStreamBootstrap(private val jsm: JetStreamManagement, private val c
         val existing = getStreamInfoOrNull(streamName)
         return if (existing == null) {
             logger.info("Creating stream {} (replicas: {})", streamName, streamConfig.replicas)
-            jsm.addStream(streamConfig)
+            try {
+                jsm.addStream(streamConfig)
+            } catch (e: JetStreamApiException) {
+                if (e.apiErrorCode != STREAM_NAME_IN_USE_ERROR_CODE && e.errorCode != STREAM_NAME_IN_USE_ERROR_CODE) {
+                    throw e
+                }
+                logger.info("Stream {} was created concurrently; updating it", streamName)
+                jsm.updateStream(streamConfig)
+            }
         } else {
             logger.info("Updating existing stream {} (replicas: {})", streamName, streamConfig.replicas)
             jsm.updateStream(streamConfig)
@@ -79,5 +87,6 @@ class NatsJetStreamBootstrap(private val jsm: JetStreamManagement, private val c
 
     companion object {
         private const val STREAM_NOT_FOUND_ERROR_CODE = 10059
+        private const val STREAM_NAME_IN_USE_ERROR_CODE = 10058
     }
 }

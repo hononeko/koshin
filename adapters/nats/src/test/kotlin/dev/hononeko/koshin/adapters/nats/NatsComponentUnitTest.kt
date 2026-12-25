@@ -315,4 +315,57 @@ class NatsComponentUnitTest {
         every { mockSub.isActive } returns false
         consumer.close()
     }
+
+    @Test
+    fun `publisher clearCache forces consumer re-ensure and consumer clearSubscriptions rebinds`() =
+        runBlocking(testDispatcher) {
+            val mockJs = mockk<JetStream>(relaxed = true)
+            var ensured = 0
+            val publisher = NatsJobQueuePublisher(
+                mockJs,
+                ioDispatcher = testDispatcher,
+                ensureConsumer = { ensured++ },
+            )
+            val job = RenovateJobEvent(RepoRef(Platform.GITHUB, "o/r"), "1", TriggerReason.WEBHOOK)
+            publisher.publish(job)
+            publisher.clearCache()
+            publisher.publish(job.copy(deliveryId = "2"))
+            assertEquals(2, ensured)
+
+            val sub1 = mockk<io.nats.client.JetStreamSubscription>(relaxed = true) {
+                every { isActive } returns true
+                every { fetch(1, any<Duration>()) } returns emptyList()
+            }
+            val sub2 = mockk<io.nats.client.JetStreamSubscription>(relaxed = true) {
+                every { isActive } returns true
+                every { fetch(1, any<Duration>()) } returns emptyList()
+            }
+            every { mockJs.subscribe(any<String>(), any<PullSubscribeOptions>()) } returnsMany listOf(sub1, sub2)
+            val consumer = NatsJobQueueConsumer(mockJs, ioDispatcher = testDispatcher)
+            assertNull(consumer.fetchNext(CredentialScope.Token(Platform.GITHUB), 1.seconds))
+            consumer.clearSubscriptions()
+            assertNull(consumer.fetchNext(CredentialScope.Token(Platform.GITHUB), 1.seconds))
+            verify(exactly = 2) { mockJs.subscribe(any<String>(), any<PullSubscribeOptions>()) }
+            consumer.close()
+        }
+
+    @Test
+    fun `bootstrap updates stream when concurrent replica creates it first`() {
+        val mockJsm = mockk<JetStreamManagement>()
+        val notFound = mockk<io.nats.client.JetStreamApiException> {
+            every { apiErrorCode } returns 10059
+            every { errorCode } returns 10059
+        }
+        val inUse = mockk<io.nats.client.JetStreamApiException> {
+            every { apiErrorCode } returns 10058
+            every { errorCode } returns 10058
+        }
+        every { mockJsm.getStreamInfo(any()) } throws notFound
+        every { mockJsm.addStream(any()) } throws inUse
+        every { mockJsm.updateStream(any()) } returns mockk<StreamInfo>()
+
+        NatsJetStreamBootstrap(mockJsm, NatsConfig()).bootstrap()
+
+        verify(exactly = 2) { mockJsm.updateStream(any()) }
+    }
 }

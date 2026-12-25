@@ -221,4 +221,28 @@ class NatsObjectStoreRepoCacheUnitTest {
         every { jsm.addStream(any()) } throws apiError(10047)
         assertThrows<JetStreamApiException> { cache.ensureBucket() }
     }
+
+    @Test
+    fun `restore and persist skip objects exceeding maxObjectBytes`() = runBlocking {
+        val smallConfig = config.copy(maxObjectBytes = 8)
+        val smallCache = NatsObjectStoreRepoCache(connection, smallConfig, cacheDir)
+        every { store.getInfo(objectName) } returns info(16)
+
+        assertFalse(smallCache.restore(repo, scope))
+        verify(exactly = 0) { store.get(any(), any()) }
+
+        smallCache.localFile(repo).apply { parent.createDirectories() }.writeText("0123456789abcdef")
+        smallCache.persist(repo, scope)
+        verify(exactly = 0) { store.put(any<ObjectMeta>(), any<InputStream>()) }
+    }
+
+    @Test
+    fun `persist refuses a symlinked cache file`() = runBlocking {
+        val secret = cacheDir.resolve("secret.txt").apply { writeText("secret") }
+        cache.localFile(repo).apply { parent.createDirectories() }.createSymbolicLinkPointingTo(secret)
+
+        cache.persist(repo, scope)
+
+        verify(exactly = 0) { store.put(any<ObjectMeta>(), any<InputStream>()) }
+    }
 }

@@ -64,9 +64,17 @@ class NatsJobQueuePublisher(
         publishInternal(subject, messageId, event)
     }
 
+    /** Invalidates cached consumer-existence entries (e.g. after a reconnect to an ephemeral NATS server). */
+    fun clearCache() {
+        ensured.clear()
+    }
+
     private fun ensureConsumerOf(scope: CredentialScope) {
         if (ensured[scope]?.let { it.elapsedNow() < ensuredFor } == true) return
         ensureConsumer(scope)
+        if (ensured.size >= MAX_CACHED_SCOPES) {
+            ensured.entries.removeIf { it.value.elapsedNow() >= ensuredFor }
+        }
         ensured[scope] = timeSource.markNow()
     }
 
@@ -87,5 +95,6 @@ class NatsJobQueuePublisher(
 
     companion object {
         val DEFAULT_ENSURED_FOR: Duration = 1.minutes
+        private const val MAX_CACHED_SCOPES = 1_000
     }
 }

@@ -14,6 +14,10 @@ import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import org.slf4j.LoggerFactory
 import java.io.IOException
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 @Suppress("LongParameterList") // All but the connection have defaults
@@ -29,6 +33,7 @@ class MaxDeliverDlqForwarder(
 ) : AutoCloseable {
     private val logger = LoggerFactory.getLogger(MaxDeliverDlqForwarder::class.java)
     private var dispatcher: Dispatcher? = null
+    private var advisoryExecutor: ExecutorService? = null
 
     internal val handledAdvisoriesCount = AtomicInteger(0)
 
@@ -52,10 +57,24 @@ class MaxDeliverDlqForwarder(
                 subject,
                 config.dlqForwarderQueueGroup,
             )
+            val executor = Executors.newSingleThreadExecutor { runnable ->
+                Thread(runnable, "koshin-dlq-advisory").apply { isDaemon = true }
+            }
             val d = connection.createDispatcher { msg ->
-                handleAdvisory(msg)
+                try {
+                    executor.execute {
+                        try {
+                            handleAdvisory(msg)
+                        } catch (@Suppress("TooGenericExceptionCaught") e: Exception) {
+                            logger.warn("Unhandled error processing MaxDeliver advisory", e)
+                        }
+                    }
+                } catch (e: RejectedExecutionException) {
+                    logger.debug("Ignoring MaxDeliver advisory during forwarder shutdown: {}", e.message)
+                }
             }
             d.subscribe(subject, config.dlqForwarderQueueGroup)
+            advisoryExecutor = executor
             dispatcher = d
         }
     }
@@ -106,6 +125,9 @@ class MaxDeliverDlqForwarder(
                 deleteFromWorkQueueWithRetry(streamSeq)
                 notifyDeadLettered(streamSeq, msgInfo)
                 return true
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw e
             } catch (@Suppress("TooGenericExceptionCaught") e: Exception) {
                 logger.warn(
                     "Attempt {}/{} failed to process exhausted message seq {} from {}: {}",
@@ -124,7 +146,7 @@ class MaxDeliverDlqForwarder(
                     )
                     throw e
                 }
-                Thread.sleep((RETRY_BACKOFF_BASE_MS * attempt).coerceAtMost(RETRY_BACKOFF_MAX_MS))
+                sleepInterruptibly((RETRY_BACKOFF_BASE_MS * attempt).coerceAtMost(RETRY_BACKOFF_MAX_MS))
             }
         }
     }
@@ -183,7 +205,8 @@ class MaxDeliverDlqForwarder(
         val subject = msgInfo.subject.orEmpty()
         val prefix = "${config.jobsSubjectPrefix}."
         if (subject.startsWith(prefix)) {
-            return subject.removePrefix(prefix).substringBefore('.')
+            val extracted = subject.removePrefix(prefix).substringBefore('.')
+            if (extracted.isNotBlank()) return extracted
         }
         return parseEventOrNull(msgInfo)?.repo?.platform?.name?.lowercase() ?: "unknown"
     }
@@ -197,9 +220,17 @@ class MaxDeliverDlqForwarder(
     ) {
         val dlqSubject = "${config.dlqSubjectPrefix}.$platform"
         val dlqMsgId = "dlq:${config.jobsStreamName}:$streamSeq"
-        val headers = if (msgInfo.headers != null) Headers(msgInfo.headers) else Headers()
-
-        val originalMsgId = headers.getFirst("Nats-Msg-Id")
+        val headers = Headers()
+        var originalMsgId: String? = null
+        msgInfo.headers?.let { existing ->
+            existing.keySet().forEach { key ->
+                if (key.equals("Nats-Msg-Id", ignoreCase = true)) {
+                    originalMsgId = existing.getFirst(key)
+                } else if (!key.startsWith("Nats-", ignoreCase = true)) {
+                    existing.get(key)?.forEach { value -> headers.add(key, value) }
+                }
+            }
+        }
         if (originalMsgId != null) {
             headers.put("Koshin-Original-Msg-Id", originalMsgId)
         }
@@ -249,17 +280,29 @@ class MaxDeliverDlqForwarder(
                     if (attempt >= maxRetries) {
                         logger.error("Failed to delete message {} after {} attempts", streamSeq, maxRetries, e)
                     } else {
-                        Thread.sleep((RETRY_BACKOFF_BASE_MS * attempt).coerceAtMost(RETRY_BACKOFF_MAX_MS))
+                        sleepInterruptibly((RETRY_BACKOFF_BASE_MS * attempt).coerceAtMost(RETRY_BACKOFF_MAX_MS))
                     }
                 }
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw e
             } catch (@Suppress("TooGenericExceptionCaught") e: Exception) {
                 logger.warn("Attempt {}/{} error deleting message {}: {}", attempt, maxRetries, streamSeq, e.message)
                 if (attempt >= maxRetries) {
                     logger.error("Failed to delete message {} after {} attempts", streamSeq, maxRetries, e)
                 } else {
-                    Thread.sleep((RETRY_BACKOFF_BASE_MS * attempt).coerceAtMost(RETRY_BACKOFF_MAX_MS))
+                    sleepInterruptibly((RETRY_BACKOFF_BASE_MS * attempt).coerceAtMost(RETRY_BACKOFF_MAX_MS))
                 }
             }
+        }
+    }
+
+    private fun sleepInterruptibly(millis: Long) {
+        try {
+            Thread.sleep(millis)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw e
         }
     }
 
@@ -275,6 +318,11 @@ class MaxDeliverDlqForwarder(
                 }
             }
             dispatcher = null
+            advisoryExecutor?.let { executor ->
+                executor.shutdownNow()
+                val _ = runCatching { executor.awaitTermination(SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS) }
+            }
+            advisoryExecutor = null
         }
     }
 
@@ -289,5 +337,6 @@ class MaxDeliverDlqForwarder(
         private const val DEFAULT_MAX_RETRIES = 5
         private const val RETRY_BACKOFF_BASE_MS = 100L
         private const val RETRY_BACKOFF_MAX_MS = 1000L
+        private const val SHUTDOWN_TIMEOUT_SECONDS = 5L
     }
 }

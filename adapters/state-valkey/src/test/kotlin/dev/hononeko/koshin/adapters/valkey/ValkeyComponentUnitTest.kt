@@ -214,12 +214,12 @@ class ValkeyComponentUnitTest {
         coEvery { mockCommands.scriptLoad(any<String>()) } returns "sha-any"
 
         coEvery {
-            mockCommands.evalsha<Long>("sha-any", ScriptOutputType.INTEGER, arrayOf(lockKey), "tok-1", "45")
+            mockCommands.evalsha<Long>("sha-any", ScriptOutputType.INTEGER, arrayOf(lockKey, dirtyKey), "tok-1", "45")
         } returns 1L
         assertTrue(adapter.extendLock(repo, "tok-1", 45.seconds))
 
         coEvery {
-            mockCommands.evalsha<Long>("sha-any", ScriptOutputType.INTEGER, arrayOf(lockKey), "tok-1", "45")
+            mockCommands.evalsha<Long>("sha-any", ScriptOutputType.INTEGER, arrayOf(lockKey, dirtyKey), "tok-1", "45")
         } returns 0L
         assertFalse(adapter.extendLock(repo, "tok-1", 45.seconds))
 
@@ -311,14 +311,15 @@ class ValkeyComponentUnitTest {
         val adapter = ValkeyRepoCoordinationAdapter(mockCommands)
 
         coEvery { mockCommands.scriptLoad(any<String>()) } returns "sha-extend"
+        val extendKeys = arrayOf(lockKey, dirtyKey)
         coEvery {
-            mockCommands.evalsha<Long>("sha-extend", ScriptOutputType.INTEGER, arrayOf(lockKey), "tok-1", "45")
+            mockCommands.evalsha<Long>("sha-extend", ScriptOutputType.INTEGER, extendKeys, "tok-1", "45")
         } throws RedisNoScriptException("NOSCRIPT No matching script. Please use EVAL.")
         coEvery {
             mockCommands.eval<Long>(
                 ValkeyRepoCoordinationAdapter.EXTEND_LOCK_SCRIPT,
                 ScriptOutputType.INTEGER,
-                arrayOf(lockKey),
+                extendKeys,
                 "tok-1",
                 "45",
             )
@@ -329,14 +330,14 @@ class ValkeyComponentUnitTest {
 
         // Generic RedisCommandExecutionException containing NOSCRIPT also falls back
         coEvery {
-            mockCommands.evalsha<Long>("sha-extend", ScriptOutputType.INTEGER, arrayOf(lockKey), "tok-1", "45")
+            mockCommands.evalsha<Long>("sha-extend", ScriptOutputType.INTEGER, extendKeys, "tok-1", "45")
         } throws RedisCommandExecutionException("ERR NOSCRIPT flushed")
 
         assertTrue(adapter.extendLock(repo, "tok-1", 45.seconds))
 
         // Null EVALSHA result throws IllegalStateException immediately without calling EVAL
         coEvery {
-            mockCommands.evalsha<Long>("sha-extend", ScriptOutputType.INTEGER, arrayOf(lockKey), "tok-1", "45")
+            mockCommands.evalsha<Long>("sha-extend", ScriptOutputType.INTEGER, extendKeys, "tok-1", "45")
         } returns null
         assertThrows<IllegalStateException> {
             adapter.extendLock(repo, "tok-1", 45.seconds)
@@ -346,7 +347,7 @@ class ValkeyComponentUnitTest {
             mockCommands.eval<Long>(
                 ValkeyRepoCoordinationAdapter.EXTEND_LOCK_SCRIPT,
                 ScriptOutputType.INTEGER,
-                arrayOf(lockKey),
+                extendKeys,
                 "tok-1",
                 "45",
             )
@@ -354,7 +355,7 @@ class ValkeyComponentUnitTest {
 
         // Non-NOSCRIPT RedisCommandExecutionException is rethrown
         coEvery {
-            mockCommands.evalsha<Long>("sha-extend", ScriptOutputType.INTEGER, arrayOf(lockKey), "tok-1", "45")
+            mockCommands.evalsha<Long>("sha-extend", ScriptOutputType.INTEGER, extendKeys, "tok-1", "45")
         } throws RedisCommandExecutionException("OOM command not allowed when used memory > 'maxmemory'.")
 
         assertThrows<RedisCommandExecutionException> {

@@ -82,7 +82,12 @@ class ValkeyRepoCoordinationAdapter(
 
         return if (outcome == ACQUIRED_RESULT) {
             if (config.lockReplicaAckTimeoutMs > 0) {
-                awaitReplicaAck(repo)
+                try {
+                    awaitReplicaAck(repo)
+                } catch (e: CancellationException) {
+                    withContext(NonCancellable) { runCatching { releaseLock(repo, token) } }
+                    throw e
+                }
             }
             AcquireResult.ACQUIRED
         } else {
@@ -96,7 +101,7 @@ class ValkeyRepoCoordinationAdapter(
         val ttlSeconds = ttl.inWholeSeconds
         require(ttlSeconds >= 1) { "ttl must be at least 1 second: $ttl" }
 
-        val keys = arrayOf(config.lockKeyFor(repo))
+        val keys = arrayOf(config.lockKeyFor(repo), config.dirtyKeyFor(repo))
         val outcome = extendLockScript.evalLong(
             keys,
             token,
@@ -203,9 +208,19 @@ class ValkeyRepoCoordinationAdapter(
             return 0
             """.trimIndent()
 
+        /** KEYS: lock, dirty. ARGV: token, ttl. Extends lock and keeps an existing dirty flag from expiring first. */
         val EXTEND_LOCK_SCRIPT =
             """
-            if redis.call("GET", KEYS[1]) == ARGV[1] then return redis.call("EXPIRE", KEYS[1], ARGV[2]) end
+            if redis.call("GET", KEYS[1]) == ARGV[1] then
+              local extended = redis.call("EXPIRE", KEYS[1], ARGV[2])
+              if extended == 1 then
+                local dirtyTtl = redis.call("TTL", KEYS[2])
+                if dirtyTtl >= 0 and dirtyTtl < tonumber(ARGV[2]) then
+                  redis.call("EXPIRE", KEYS[2], ARGV[2])
+                end
+              end
+              return extended
+            end
             return 0
             """.trimIndent()
 
