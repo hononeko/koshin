@@ -4,6 +4,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.slf4j.MDCContext
 import kotlinx.coroutines.withContext
@@ -89,7 +90,8 @@ class RunnerRenovateLauncher(
             // Not closed: destroy() closes the channel.
             val lines = Channels.newInputStream(channel).bufferedReader()
             while (true) {
-                val line = lines.readLine() ?: throw IOException("The runner hung up before Renovate exited")
+                val line = readLineBounded(lines, MAX_RUNNER_FRAME_CHARS)
+                    ?: throw IOException("The runner hung up before Renovate exited")
                 when (val message = Json.decodeFromString<RunnerMessage>(line)) {
                     is RunnerMessage.Output -> onOutput(message.stream, message.line)
                     is RunnerMessage.Exited -> return message.code
@@ -108,12 +110,14 @@ class RunnerRenovateLauncher(
                     ?: logger.warn("The runner did not confirm the run was killed within {}", KILL_CONFIRM_TIMEOUT)
             }
             withContext(ioDispatcher) { channel.close() }
-            reader.cancel()
+            withTimeoutOrNull(READER_JOIN_TIMEOUT) { reader.cancelAndJoin() }
         }
     }
 
     companion object {
         private val logger = LoggerFactory.getLogger(RunnerRenovateLauncher::class.java)
-        private val KILL_CONFIRM_TIMEOUT = 15.seconds
+        private val KILL_CONFIRM_TIMEOUT = 10.seconds
+        private val READER_JOIN_TIMEOUT = 2.seconds
+        private const val MAX_RUNNER_FRAME_CHARS = MAX_OUTPUT_LINE_CHARS + 65_536
     }
 }

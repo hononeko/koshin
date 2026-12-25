@@ -20,7 +20,7 @@ internal object Posix {
 
     private val prctl: MethodHandle? = downcall(
         "prctl",
-        FunctionDescriptor.of(JAVA_INT, JAVA_INT, JAVA_LONG),
+        FunctionDescriptor.of(JAVA_INT, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG),
         Linker.Option.firstVariadicArg(1),
     )
     private val waitpid: MethodHandle? =
@@ -43,7 +43,7 @@ internal object Posix {
     fun becomeChildSubreaper(): Boolean {
         val call = prctl ?: return false
         return try {
-            call.invokeExact(PR_SET_CHILD_SUBREAPER, 1L) as Int == 0
+            call.invokeExact(PR_SET_CHILD_SUBREAPER, 1L, 0L, 0L, 0L) as Int == 0
         } catch (@Suppress("TooGenericExceptionCaught") e: Throwable) {
             logger.debug("prctl(PR_SET_CHILD_SUBREAPER) failed", e)
             false

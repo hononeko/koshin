@@ -26,24 +26,34 @@ class RenovateOutputLogger(
 ) {
 
     fun log(line: String, stream: String) {
-        // On the raw line, also for JSON: escapes never touch token characters, so it has every secret its values have
-        val hasSecret = redactor.containsSecret(line)
         val json = parse(line)
         if (json == null) {
+            val redactedLine = if (redactor.containsSecret(line)) redactor.redact(line) else line
             logger.atLevel(if (stream == STDERR) Level.WARN else Level.INFO)
                 .addKeyValue("stream", stream)
-                .log(if (hasSecret) redactor.redact(line) else line)
+                .log(redactedLine)
             return
         }
-        // Redacted value by value: a token pattern could span a JSON escape in the raw line
-        val safeJson = if (hasSecret) redact(json) as JsonObject else json
-        val safeLine = if (hasSecret) safeJson.toString() else line
+        // Inspect parsed strings so JSON escapes (\uXXXX, \/) cannot bypass raw-line secret checks.
+        val needsRedaction = redactor.containsSecret(line) || (redactor.hasTrackedSecrets() && containsSecret(json))
+        val safeJson = if (needsRedaction) redact(json) as JsonObject else json
+        val safeLine = if (needsRedaction) safeJson.toString() else line
         val renovateLevel = (safeJson["level"] as? JsonPrimitive)?.intOrNull
         val message = (safeJson["msg"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: safeLine
         logger.atLevel(levelOf(renovateLevel))
             .addMarker(Markers.appendRaw(RENOVATE_FIELD, safeLine))
             .addKeyValue("stream", stream)
             .log(message)
+    }
+
+    private fun containsSecret(element: JsonElement): Boolean = when (element) {
+        is JsonObject -> element.entries.any { (key, value) ->
+            redactor.containsSecret(key) || containsSecret(value)
+        }
+
+        is JsonArray -> element.any(::containsSecret)
+
+        is JsonPrimitive -> element.isString && redactor.containsSecret(element.content)
     }
 
     private fun redact(element: JsonElement): JsonElement = when (element) {

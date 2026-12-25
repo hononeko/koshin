@@ -6,6 +6,10 @@ import dev.hononeko.koshin.core.model.PlatformCredentials
 import dev.hononeko.koshin.core.model.RepoRef
 import dev.hononeko.koshin.core.ports.CliExecutorPort
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerializationException
@@ -16,8 +20,12 @@ import kotlinx.serialization.json.put
 import org.slf4j.LoggerFactory
 import java.net.URI
 import java.nio.file.Path
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.TimeSource
 
+@Suppress("LongParameterList") // All but baseDir have sensible defaults
 class RenovateProcessExecutor(
     private val baseDir: Path,
     private val binarySource: String = WorkerSettings.DEFAULT_RENOVATE_BINARY_SOURCE,
@@ -30,6 +38,8 @@ class RenovateProcessExecutor(
     private val repoCache: RepoCacheSettings = RepoCacheSettings(),
     private val cacheDir: Path = baseDir.resolve(WorkerSettings.RENOVATE_CACHE_SUBDIR),
     private val redactor: SecretRedactor = SecretRedactor.shared,
+    private val silentWarnInterval: Duration = DEFAULT_SILENT_WARN_INTERVAL,
+    private val metrics: WorkerMetrics = WorkerMetrics(),
 ) : CliExecutorPort {
 
     private val logger = LoggerFactory.getLogger(RenovateProcessExecutor::class.java)
@@ -62,27 +72,86 @@ class RenovateProcessExecutor(
         redactor.track(creds.token).use { _ ->
             val rateLimit = RateLimitDetector(repo.platform, rateLimitPattern)
             val env = buildEnvironment(repo, creds)
+            val startedAt = TimeSource.Monotonic.markNow()
+            val lastOutput = AtomicReference(startedAt)
             val run = launcher.launch(command + repo.repository, env, baseDir) { stream, line ->
+                lastOutput.set(TimeSource.Monotonic.markNow())
                 if (stream == OutputStreamName.STDOUT) rateLimit.inspect(line)
                 outputLogger.log(line, stream.label)
             }
+            metrics.runStarted()
             logger.info("Started renovate for {}", repo)
 
+            var outcome = "error"
             try {
-                // Returns once the output has been read too: the rate-limit verdict is in the last lines.
-                val exitCode = withTimeoutOrNull(timeout) { run.awaitExit() }
-                if (exitCode == null) {
-                    logger.warn("Renovate for {} exceeded {}; killing process tree", repo, timeout)
-                    return JobExecutionResult.TimedOut
-                }
-                logger.info("Renovate for {} exited with code {}", repo, exitCode)
-                return rateLimit.result()
-                    ?.also { logger.warn("Renovate for {} was rate-limited (retry after {})", repo, it.retryAfter) }
-                    ?: if (exitCode == 0) JobExecutionResult.Success else JobExecutionResult.Failed(exitCode)
+                val exitCode = awaitWithSilentWatchdog(repo, run, timeout, startedAt, lastOutput)
+                val result = classifyResult(repo, exitCode, timeout, rateLimit)
+                outcome = outcomeLabel(result)
+                return result
             } finally {
+                metrics.runFinished(outcome, startedAt.elapsedNow())
                 withContext(NonCancellable) { run.destroy() }
             }
         }
+    }
+
+    private suspend fun awaitWithSilentWatchdog(
+        repo: RepoRef,
+        run: RenovateRun,
+        timeout: Duration,
+        startedAt: TimeSource.Monotonic.ValueTimeMark,
+        lastOutput: AtomicReference<TimeSource.Monotonic.ValueTimeMark>,
+    ): Int? = withTimeoutOrNull(timeout) {
+        coroutineScope {
+            val watchdog = if (silentWarnInterval.isPositive() && silentWarnInterval.isFinite()) {
+                launch {
+                    while (isActive) {
+                        delay(silentWarnInterval)
+                        val silentFor = lastOutput.get().elapsedNow()
+                        if (silentFor >= silentWarnInterval) {
+                            metrics.recordSilentWarning()
+                            logger.warn(
+                                "Renovate for {} has produced no output for {} (running for {}; timeout {})",
+                                repo,
+                                silentFor,
+                                startedAt.elapsedNow(),
+                                timeout,
+                            )
+                        }
+                    }
+                }
+            } else {
+                null
+            }
+            try {
+                run.awaitExit()
+            } finally {
+                watchdog?.cancel()
+            }
+        }
+    }
+
+    private fun classifyResult(
+        repo: RepoRef,
+        exitCode: Int?,
+        timeout: Duration,
+        rateLimit: RateLimitDetector,
+    ): JobExecutionResult {
+        if (exitCode == null) {
+            logger.warn("Renovate for {} exceeded {}; killing process tree", repo, timeout)
+            return JobExecutionResult.TimedOut
+        }
+        logger.info("Renovate for {} exited with code {}", repo, exitCode)
+        return rateLimit.result()
+            ?.also { logger.warn("Renovate for {} was rate-limited (retry after {})", repo, it.retryAfter) }
+            ?: if (exitCode == 0) JobExecutionResult.Success else JobExecutionResult.Failed(exitCode)
+    }
+
+    private fun outcomeLabel(result: JobExecutionResult): String = when (result) {
+        is JobExecutionResult.Success -> "success"
+        is JobExecutionResult.Failed -> "failed"
+        is JobExecutionResult.RateLimited -> "rate_limited"
+        is JobExecutionResult.TimedOut -> "timed_out"
     }
 
     fun buildEnvironment(repo: RepoRef, creds: PlatformCredentials): Map<String, String> = buildMap {
@@ -120,13 +189,21 @@ class RenovateProcessExecutor(
         if (existing == null) {
             logger.warn("Inherited RENOVATE_HOST_RULES is not a JSON array; request limits are not applied")
         }
-        return existing?.let { JsonArray(it + requestLimitRule(repo, creds)).toString() } ?: inherited
+        val rule = existing?.let { requestLimitRule(repo, creds) }
+        return if (existing != null && rule != null) JsonArray(existing + rule).toString() else inherited
     }
 
-    private fun requestLimitRule(repo: RepoRef, creds: PlatformCredentials) = buildJsonObject {
-        put("matchHost", URI(creds.endpoint ?: defaultEndpoint(repo.platform)).host)
-        requestLimits.maxRequestsPerSecond?.let { put("maxRequestsPerSecond", it) }
-        requestLimits.concurrentRequestLimit?.let { put("concurrentRequestLimit", it) }
+    private fun requestLimitRule(repo: RepoRef, creds: PlatformCredentials) = runCatching {
+        URI(creds.endpoint ?: defaultEndpoint(repo.platform)).host
+    }.getOrNull()?.takeIf { it.isNotBlank() }?.let { host ->
+        buildJsonObject {
+            put("matchHost", host)
+            requestLimits.maxRequestsPerSecond?.let { put("maxRequestsPerSecond", it) }
+            requestLimits.concurrentRequestLimit?.let { put("concurrentRequestLimit", it) }
+        }
+    } ?: run {
+        logger.warn("Could not parse host for {} endpoint; request limits are not applied", repo.platform)
+        null
     }
 
     companion object {
@@ -176,6 +253,7 @@ class RenovateProcessExecutor(
          */
         val KEY_HOLDER_GUARDRAILS = mapOf(
             "RENOVATE_ALLOWED_COMMANDS" to "[]",
+            "RENOVATE_ALLOWED_POST_UPGRADE_COMMANDS" to "[]",
             "RENOVATE_ALLOW_SHELL_EXECUTOR_FOR_POST_UPGRADE_COMMANDS" to "false",
         )
 
@@ -184,6 +262,7 @@ class RenovateProcessExecutor(
             "GITHUB_TOKEN",
             "GITLAB_TOKEN",
             "RENOVATE_ENDPOINT",
+            "RENOVATE_LOCAL_DIR",
             "INTERNAL_TRIGGER_TOKEN",
             "RUNNER_SOCKET",
             // koshin settings that only look like Renovate options; they reach Renovate as RENOVATE_HOST_RULES.
@@ -197,7 +276,8 @@ class RenovateProcessExecutor(
             "RENOVATE_X_S3_PATH_STYLE",
         ) + RAW_PRIVATE_KEY_ENV
         private val STRIPPED_PREFIXES = listOf("NATS_", "VALKEY_", "GITHUB_APP_")
-        private const val STRIPPED_SUFFIX = "_WEBHOOK_SECRET"
+        private val STRIPPED_SUFFIXES = listOf("_WEBHOOK_SECRET", "_SERVICE_HOST", "_SERVICE_PORT")
+        val DEFAULT_SILENT_WARN_INTERVAL: Duration = 5.minutes
 
         /** GitHub itself, not GHES; an endpoint without a host it can parse counts as github.com, so nothing leaks. */
         private fun isGitHubCom(repo: RepoRef, creds: PlatformCredentials): Boolean {
@@ -212,7 +292,8 @@ class RenovateProcessExecutor(
 
         fun isStripped(key: String): Boolean = key in STRIPPED_ENV ||
             STRIPPED_PREFIXES.any { key.startsWith(it) } ||
-            key.endsWith(STRIPPED_SUFFIX)
+            STRIPPED_SUFFIXES.any { key.endsWith(it) } ||
+            ("_PORT_" in key && (key.endsWith("_TCP") || key.endsWith("_TCP_ADDR") || key.endsWith("_TCP_PORT")))
     }
 }
 

@@ -46,6 +46,25 @@ class WorkerApplicationTest {
     }
 
     @Test
+    fun `GET metrics renders Prometheus exposition for worker runs`() = testApplication {
+        val metrics = WorkerMetrics().apply {
+            runStarted()
+            recordSilentWarning()
+            runFinished("success", 1500.milliseconds)
+        }
+        application { workerModule(metrics = metrics) { true } }
+
+        val response = client.get("/metrics")
+        assertEquals(HttpStatusCode.OK, response.status)
+        val body = response.bodyAsText()
+        assertTrue(body.contains("koshin_worker_active_runs 0"))
+        assertTrue(body.contains("""koshin_worker_runs_total{outcome="success"} 1"""))
+        assertTrue(body.contains("koshin_worker_run_duration_seconds_sum 1.5"))
+        assertTrue(body.contains("koshin_worker_run_duration_seconds_count 1"))
+        assertTrue(body.contains("koshin_worker_silent_run_warnings_total 1"))
+    }
+
+    @Test
     fun `embedded Netty server serves healthz over h2c`() = runBlocking {
         val server = createWorkerServer(WorkerSettings(port = 0)).start(wait = false)
         try {

@@ -513,4 +513,22 @@ class RenovateProcessExecutorTest {
         )
         assertFalse(redactor.containsSecret(token), "only tracked while the run lasts")
     }
+
+    @Test
+    fun `strips RENOVATE_LOCAL_DIR, Kubernetes service-link vars, and handles invalid endpoint URI`() {
+        val inherited = env + mapOf(
+            "RENOVATE_LOCAL_DIR" to "/escape",
+            "KUBERNETES_SERVICE_HOST" to "10.0.0.1",
+            "KOSHIN_PROXY_SERVICE_PORT" to "8080",
+            "KOSHIN_PROXY_PORT_8080_TCP" to "tcp://10.0.0.2:8080",
+        )
+        val limits = RenovateRequestLimits(maxRequestsPerSecond = 2.0)
+        val built = executor("true", inherited, limits)
+            .buildEnvironment(repo, PlatformCredentials("ghs_tok", endpoint = "not a valid uri"))
+        assertFalse(built.containsKey("RENOVATE_LOCAL_DIR"))
+        assertFalse(built.containsKey("KUBERNETES_SERVICE_HOST"))
+        assertFalse(built.containsKey("KOSHIN_PROXY_SERVICE_PORT"))
+        assertFalse(built.containsKey("KOSHIN_PROXY_PORT_8080_TCP"))
+        assertFalse(built.containsKey("RENOVATE_HOST_RULES"))
+    }
 }

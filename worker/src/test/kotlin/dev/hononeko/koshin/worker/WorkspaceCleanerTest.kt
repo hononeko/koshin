@@ -95,17 +95,31 @@ class WorkspaceCleanerTest {
     }
 
     @Test
-    fun `purgeAll skips entries it cannot delete`() = runTest {
-        val locked = baseDir.resolve("lost+found").createDirectories()
+    fun `purgeAll deletes read-only directories too`() = runTest {
+        val locked = baseDir.resolve("go-mod-cache").createDirectories()
         locked.resolve("file").writeText("x")
         locked.toFile().setWritable(false)
         baseDir.resolve("stray.log").writeText("x")
-        try {
-            WorkspaceCleaner(baseDir).purgeAll()
-            assertFalse(baseDir.resolve("stray.log").exists())
-        } finally {
-            locked.toFile().setWritable(true)
-        }
+        WorkspaceCleaner(baseDir).purgeAll()
+        assertFalse(baseDir.resolve("stray.log").exists())
+        assertFalse(locked.exists())
+    }
+
+    @Test
+    fun `cleanup deletes read-only workspace directories and empties ephemeral home and tmp subdirs`() = runTest {
+        val cleaner = WorkspaceCleaner(baseDir)
+        val workspace = seed(githubRepo, cleaner)
+        val readOnly = workspace.resolve("pkg/mod").createDirectories()
+        readOnly.resolve("module.go").writeText("package mod")
+        readOnly.toFile().setWritable(false)
+        baseDir.resolve("home").createDirectories().resolve(".gitconfig").writeText("[user]")
+        baseDir.resolve("tmp").createDirectories().resolve("leftover").writeText("secret")
+
+        cleaner.cleanup(githubRepo)
+
+        assertFalse(workspace.exists())
+        assertTrue(baseDir.resolve("home").listDirectoryEntries().isEmpty())
+        assertTrue(baseDir.resolve("tmp").listDirectoryEntries().isEmpty())
     }
 
     @Test

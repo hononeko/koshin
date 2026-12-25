@@ -28,7 +28,7 @@ class WorkerSettingsTest {
         assertEquals("nats://koshin-nats:4222", settings.natsUrl)
         assertEquals(Path("/tmp/renovate"), settings.renovateBaseDir)
         assertEquals("global", settings.renovateBinarySource)
-        assertEquals("redis://koshin-valkey:6379", settings.renovateRedisUrl)
+        assertNull(settings.renovateRedisUrl)
         assertNull(settings.githubToken)
         assertEquals(Duration.ZERO, settings.idleTimeout)
         assertEquals(Duration.ZERO, settings.maxLifetime)
@@ -180,7 +180,7 @@ class WorkerSettingsTest {
         assertEquals(setOf(Platform.GITHUB, Platform.GITLAB), settings.platforms)
         assertEquals(Path("/work"), settings.renovateBaseDir)
         assertEquals("install", settings.renovateBinarySource)
-        assertEquals("redis://coord:6379", settings.renovateRedisUrl)
+        assertNull(settings.renovateRedisUrl, "coordination VALKEY_URL must not be forwarded to Renovate")
         assertEquals("https://ghe/api/v3", settings.githubEndpoint)
         assertEquals("https://gitlab.example.com/api/v4", settings.gitlabEndpoint)
         assertEquals(10.seconds, settings.idleTimeout)
@@ -257,12 +257,10 @@ class WorkerSettingsTest {
     }
 
     @Test
-    fun `rediss VALKEY_URL is accepted as Renovate package cache and non-redis is rejected`() {
-        val secure = WorkerSettings.fromEnv(mapOf("VALKEY_URL" to "rediss://secure:6380"))
-        assertEquals("rediss://secure:6380", secure.renovateRedisUrl)
-
-        val nonRedis = WorkerSettings.fromEnv(mapOf("VALKEY_URL" to "http://host:6379"))
-        assertNull(nonRedis.renovateRedisUrl)
+    fun `coordination VALKEY_URL is never forwarded as RENOVATE_REDIS_URL`() {
+        assertNull(WorkerSettings.fromEnv(mapOf("VALKEY_URL" to "rediss://secure:6380")).renovateRedisUrl)
+        assertNull(WorkerSettings.fromEnv(mapOf("VALKEY_URL" to "redis://:secret@coord:6379")).renovateRedisUrl)
+        assertNull(WorkerSettings.fromEnv(mapOf("VALKEY_URL" to "http://host:6379")).renovateRedisUrl)
     }
 
     @Test

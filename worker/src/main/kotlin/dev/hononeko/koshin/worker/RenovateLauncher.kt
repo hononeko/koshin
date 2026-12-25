@@ -1,6 +1,5 @@
 package dev.hononeko.koshin.worker
 
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -14,6 +13,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import org.slf4j.LoggerFactory
+import java.io.BufferedReader
 import java.io.IOException
 import java.io.InputStream
 import java.nio.file.Path
@@ -62,9 +62,9 @@ fun interface ProcessKiller {
 
     companion object {
         private val logger = LoggerFactory.getLogger(ProcessKiller::class.java)
-        private val KILL_WAIT = 5.seconds
+        private val KILL_WAIT = 2.seconds
         private const val POLL_MILLIS = 10L
-        private const val MAX_SWEEPS = 5
+        private const val MAX_SWEEPS = 4
 
         /** Renovate and its descendants. A daemonized process is no longer a descendant, so it survives. */
         val TREE = ProcessKiller { process ->
@@ -174,8 +174,8 @@ class LocalRenovateLauncher(
                 started.set(process)
                 process.outputStream.close()
             }
-        } catch (e: CancellationException) {
-            // Cancelled once it had started: nobody else can kill it.
+        } catch (@Suppress("TooGenericExceptionCaught") e: Throwable) {
+            // Cancelled or I/O error once it had started: nobody else can kill it.
             started.get()?.let { withContext(NonCancellable + ioDispatcher) { killer.kill(it) } }
             throw e
         }
@@ -203,14 +203,23 @@ class LocalRenovateLauncher(
 
         private suspend fun awaitOutput() {
             if (pumps.isCompleted) return
-            withTimeoutOrNull(OUTPUT_DRAIN_TIMEOUT) { pumps.join() }
-                ?: logger.warn("Output of pid {} still open after exit; abandoning", process.pid())
+            if (withTimeoutOrNull(OUTPUT_DRAIN_TIMEOUT) { pumps.join() } == null) {
+                logger.warn("Output of pid {} still open after exit; abandoning", process.pid())
+                pumps.cancel()
+                val _ = runCatching { process.inputStream.close() }
+                val _ = runCatching { process.errorStream.close() }
+            }
         }
     }
 
     private fun pump(stream: InputStream, name: OutputStreamName, onOutput: (OutputStreamName, String) -> Unit) {
         try {
-            stream.bufferedReader().useLines { lines -> lines.forEach { onOutput(name, it) } }
+            stream.bufferedReader().use { reader ->
+                while (true) {
+                    val line = readLineBounded(reader) ?: break
+                    onOutput(name, line)
+                }
+            }
         } catch (@Suppress("SwallowedException") _: IOException) {
             // Stream closed while the process was being killed
         }
@@ -221,3 +230,32 @@ class LocalRenovateLauncher(
         private val OUTPUT_DRAIN_TIMEOUT = 2.seconds
     }
 }
+
+internal const val MAX_OUTPUT_LINE_CHARS = 2 * 1024 * 1024
+private const val TRUNCATED_SUFFIX = "...[truncated]"
+
+/** Reads one newline-delimited line without buffering past [maxChars], preventing OOM on giant output lines. */
+internal fun readLineBounded(reader: BufferedReader, maxChars: Int = MAX_OUTPUT_LINE_CHARS): String? {
+    val sb = StringBuilder()
+    var truncated = false
+    while (true) {
+        val ch = reader.read()
+        when {
+            ch == -1 -> return if (sb.isEmpty() && !truncated) null else finishLine(sb, truncated)
+
+            ch == '\n'.code -> {
+                if (!truncated && sb.isNotEmpty() && sb[sb.length - 1] == '\r') {
+                    sb.setLength(sb.length - 1)
+                }
+                return finishLine(sb, truncated)
+            }
+
+            sb.length < maxChars -> sb.append(ch.toChar())
+
+            else -> truncated = true
+        }
+    }
+}
+
+private fun finishLine(sb: StringBuilder, truncated: Boolean): String =
+    if (truncated) sb.append(TRUNCATED_SUFFIX).toString() else sb.toString()

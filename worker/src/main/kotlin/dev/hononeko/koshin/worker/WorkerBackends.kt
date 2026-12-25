@@ -35,14 +35,17 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.slf4j.LoggerFactory
 import java.nio.file.Path
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
@@ -92,15 +95,39 @@ class WorkerBackends(
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val nats = AtomicReference<NatsBackend?>(null)
     private val valkey = AtomicReference<ValkeyBackend?>(null)
+    private val closed = AtomicBoolean(false)
     private val ready = CompletableDeferred<Ports>()
-    private var initJob: Job? = null
+    private val initJob = AtomicReference<Job?>(null)
 
     fun startAsync() {
-        initJob = scope.launch {
-            val natsBackend = retrying("NATS") { withContext(ioDispatcher) { connectNats() } }
-            nats.set(natsBackend)
-            val valkeyBackend = retrying("Valkey") { connectValkey() }
-            valkey.set(valkeyBackend)
+        if (closed.get() || initJob.get() != null) return
+        val job = scope.launch {
+            val natsDeferred = async {
+                retrying("NATS") {
+                    withContext(ioDispatcher) {
+                        val created = connectNats()
+                        if (closed.get() || !nats.compareAndSet(null, created)) {
+                            val _ = runCatching { created.close() }
+                            null
+                        } else {
+                            created
+                        }
+                    }
+                }
+            }
+            val valkeyDeferred = async {
+                retrying("Valkey") {
+                    val created = connectValkey()
+                    if (closed.get() || !valkey.compareAndSet(null, created)) {
+                        val _ = runCatching { created.close() }
+                        null
+                    } else {
+                        created
+                    }
+                }
+            }
+            val natsBackend = natsDeferred.await() ?: return@launch
+            val valkeyBackend = valkeyDeferred.await() ?: return@launch
             ready.complete(
                 Ports(
                     consumer = natsBackend.consumer,
@@ -113,6 +140,9 @@ class WorkerBackends(
                 ),
             )
             logger.info("Connected to NATS and Valkey")
+        }
+        if (!initJob.compareAndSet(null, job)) {
+            job.cancel()
         }
     }
 
@@ -142,13 +172,21 @@ class WorkerBackends(
     }
 
     override fun close() {
-        runBlocking { initJob?.cancelAndJoin() }
+        closed.set(true)
+        runBlocking { withTimeoutOrNull(CLOSE_JOIN_TIMEOUT) { initJob.getAndSet(null)?.cancelAndJoin() } }
         ready.cancel()
-        val _ = nats.getAndSet(null)?.let { runCatching { it.close() } }
-        val _ = valkey.getAndSet(null)?.let { runCatching { it.close() } }
+        scope.cancel()
+        nats.getAndSet(null)?.let { backend ->
+            runCatching { backend.close() }.onFailure { logger.warn("Error closing NATS backend", it) }
+        }
+        valkey.getAndSet(null)?.let { backend ->
+            runCatching { backend.close() }.onFailure { logger.warn("Error closing Valkey backend", it) }
+        }
     }
 
     companion object {
+        private val CLOSE_JOIN_TIMEOUT: Duration = 5.seconds
+
         /**
          * With [repoCache] set, Renovate's repository caches under [cacheDir] are synced with that bucket. The streams
          * are ensured here too; the scope consumers are created by publishers, and their upkeep and the DLQ
@@ -164,15 +202,21 @@ class WorkerBackends(
             require(repoCache == null || cacheDir != null) { "cacheDir is required with a repo cache bucket" }
             val reconnectScope = CoroutineScope(SupervisorJob() + ioDispatcher)
             val cacheRef = AtomicReference<NatsObjectStoreRepoCache?>(null)
+            val consumerRef = AtomicReference<NatsJobQueueConsumer?>(null)
+            val publisherRef = AtomicReference<NatsJobQueuePublisher?>(null)
             val bootstrap = { conn: Connection ->
                 NatsJetStreamBootstrap(conn, config).bootstrap()
                 cacheRef.get()?.ensureBucket()
+                publisherRef.get()?.clearCache()
+                consumerRef.get()?.clearSubscriptions()
                 Unit
             }
+            val reconnectBootstrapper =
+                NatsReconnectBootstrapper(reconnectScope, ioDispatcher = ioDispatcher, bootstrap = bootstrap)
             val options = Options.Builder()
                 .server(url)
                 .maxReconnects(-1)
-                .slf4jLogging(NatsReconnectBootstrapper(reconnectScope, bootstrap = bootstrap))
+                .slf4jLogging(reconnectBootstrapper)
                 .build()
             val connection = Nats.connect(options)
             try {
@@ -180,12 +224,14 @@ class WorkerBackends(
                     cacheRef.set(NatsObjectStoreRepoCache(connection, it, checkNotNull(cacheDir), ioDispatcher))
                 }
                 bootstrap(connection)
-                val consumer = NatsJobQueueConsumer(connection, config)
+                val consumer = NatsJobQueueConsumer(connection, config).also { consumerRef.set(it) }
+                val publisher = NatsJobQueuePublisher(connection, config, ioDispatcher = ioDispatcher)
+                    .also { publisherRef.set(it) }
                 return NatsBackend(
                     consumer = consumer,
                     queueDepth = NatsQueueDepth(connection.jetStreamManagement(), config, ioDispatcher),
-                    publisher = NatsJobQueuePublisher(connection, config, ioDispatcher = ioDispatcher),
-                    healthy = connection::isConnected,
+                    publisher = publisher,
+                    healthy = { connection.isConnected() && reconnectBootstrapper.isBootstrapped },
                     repoCache = cacheRef.get() ?: NoOpRepoCache,
                 ) {
                     reconnectScope.cancel()
@@ -206,8 +252,9 @@ class WorkerBackends(
             ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
         ): ValkeyBackend {
             val client = RedisClient.create(config.toRedisUri())
+            var connection: io.lettuce.core.api.StatefulRedisConnection<String, String>? = null
             try {
-                val connection = withContext(ioDispatcher) { client.connect() }
+                connection = withContext(ioDispatcher) { client.connect() }
                 val coordination = ValkeyRepoCoordinationAdapter(connection, config)
                 coordination.preloadScripts()
                 val throttle = ValkeyPlatformThrottleAdapter(connection, config, throttleConfig)
@@ -215,11 +262,13 @@ class WorkerBackends(
                 val warmWorkers = ValkeyWarmWorkerAdapter(connection, config)
                 warmWorkers.preloadScripts()
                 val health = ValkeyConnectionHealth(connection, pingTimeout = config.commandTimeout)
+                val openConn = connection
                 return ValkeyBackend(coordination, throttle, health::ping, warmWorkers) {
-                    val _ = runCatching { connection.close() }
+                    val _ = runCatching { openConn.close() }
                     client.shutdown()
                 }
             } catch (@Suppress("TooGenericExceptionCaught") e: Exception) {
+                val _ = runCatching { connection?.close() }
                 val _ = runCatching { client.shutdown() }
                 throw e
             }

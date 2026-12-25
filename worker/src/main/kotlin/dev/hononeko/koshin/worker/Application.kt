@@ -19,14 +19,21 @@ import io.ktor.server.netty.Netty
 import io.ktor.server.netty.NettyApplicationEngine
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.response.respond
+import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.routing
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.Serializable
 import org.slf4j.LoggerFactory
 import org.slf4j.bridge.SLF4JBridgeHandler
+import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 import kotlin.system.exitProcess
 
@@ -35,7 +42,10 @@ private val logger = LoggerFactory.getLogger("dev.hononeko.koshin.worker.Applica
 @Serializable
 data class HealthResponse(val status: String)
 
-fun Application.workerModule(readinessCheck: suspend () -> Boolean = { true }) {
+fun Application.workerModule(readinessCheck: suspend () -> Boolean = { true }) =
+    workerModule(WorkerMetrics(), readinessCheck)
+
+fun Application.workerModule(metrics: WorkerMetrics, readinessCheck: suspend () -> Boolean = { true }) {
     install(ContentNegotiation) {
         json()
     }
@@ -52,6 +62,10 @@ fun Application.workerModule(readinessCheck: suspend () -> Boolean = { true }) {
                 call.respond(HttpStatusCode.ServiceUnavailable, HealthResponse(status = "not_ready"))
             }
         }
+
+        get("/metrics") {
+            call.respondText(metrics.render(), WorkerMetrics.CONTENT_TYPE)
+        }
     }
 }
 
@@ -64,6 +78,7 @@ fun createWorkerServer(
     readinessCheck: suspend () -> Boolean = { true },
     onStopping: () -> Unit = {},
     onStopped: () -> Unit = {},
+    metrics: WorkerMetrics = WorkerMetrics(),
 ): EmbeddedServer<NettyApplicationEngine, NettyApplicationEngine.Configuration> = embeddedServer(
     factory = Netty,
     configure = {
@@ -76,7 +91,7 @@ fun createWorkerServer(
     module = {
         monitor.subscribe(ApplicationStopping) { onStopping() }
         monitor.subscribe(ApplicationStopped) { onStopped() }
-        workerModule(readinessCheck)
+        workerModule(metrics, readinessCheck)
     },
 )
 
@@ -85,25 +100,42 @@ fun createWorkerServer(
  * the daemon finishes on its own (drain-then-exit or max lifetime). Returns true in the second case, for the
  * process to exit 0. Either way the server's stop hooks stop the daemon and then run [onStopped].
  */
+@Suppress("LongParameterList") // Internal wiring helper; metrics has a default
 internal fun serveWorker(
     settings: WorkerSettings,
     readinessCheck: suspend () -> Boolean,
     presence: WarmPresence?,
     onStopped: () -> Unit,
+    metrics: WorkerMetrics = WorkerMetrics(),
     newDaemon: (onFinished: () -> Unit) -> WorkerDaemon,
-): Boolean {
+): Boolean = serveWorkerWithExitCode(settings, readinessCheck, presence, onStopped, metrics, newDaemon) != null
+
+@Suppress("LongParameterList") // Internal wiring helper; metrics has a default
+internal fun serveWorkerWithExitCode(
+    settings: WorkerSettings,
+    readinessCheck: suspend () -> Boolean,
+    presence: WarmPresence?,
+    onStopped: () -> Unit,
+    metrics: WorkerMetrics = WorkerMetrics(),
+    newDaemon: (onFinished: () -> Unit) -> WorkerDaemon,
+): Int? {
     val finished = AtomicBoolean(false)
+    val stopping = AtomicBoolean(false)
+    val exitCode = AtomicInteger(0)
     val stopped = CountDownLatch(1)
     lateinit var server: EmbeddedServer<NettyApplicationEngine, NettyApplicationEngine.Configuration>
-    val daemon = newDaemon {
+    lateinit var daemon: WorkerDaemon
+    daemon = newDaemon {
+        exitCode.set(daemon.exitCode)
         finished.set(true)
         // Off the daemon's coroutine, which stopping the server cancels and joins
         thread(name = "koshin-worker-exit") { server.stop(EXIT_GRACE_MILLIS, EXIT_TIMEOUT_MILLIS) }
     }
     server = createWorkerServer(
         settings = settings,
-        readinessCheck = readinessCheck,
+        readinessCheck = { !stopping.get() && readinessCheck() },
         onStopping = {
+            stopping.set(true)
             presence?.stop()
             daemon.stop()
         },
@@ -114,27 +146,30 @@ internal fun serveWorker(
                 stopped.countDown()
             }
         },
+        metrics = metrics,
     )
     server.start(wait = false)
     presence?.start()
     daemon.start()
     stopped.await()
-    return finished.get()
+    return if (finished.get()) exitCode.get() else null
 }
 
 private const val EXIT_GRACE_MILLIS = 500L
 private const val EXIT_TIMEOUT_MILLIS = 5_000L
 
-internal fun cliExecutor(settings: WorkerSettings): CliExecutorPort = RenovateProcessExecutor(
-    baseDir = settings.renovateBaseDir,
-    binarySource = settings.renovateBinarySource,
-    redisUrl = settings.renovateRedisUrl,
-    requestLimits = settings.requestLimits,
-    rateLimitPattern = Regex(settings.rateLimitLogPattern),
-    repoCache = settings.repoCache,
-    cacheDir = settings.renovateCacheDir,
-    launcher = settings.runnerSocket?.let { RunnerRenovateLauncher(it) } ?: LocalRenovateLauncher(),
-)
+internal fun cliExecutor(settings: WorkerSettings, metrics: WorkerMetrics = WorkerMetrics()): CliExecutorPort =
+    RenovateProcessExecutor(
+        baseDir = settings.renovateBaseDir,
+        binarySource = settings.renovateBinarySource,
+        redisUrl = settings.renovateRedisUrl,
+        requestLimits = settings.requestLimits,
+        rateLimitPattern = Regex(settings.rateLimitLogPattern),
+        repoCache = settings.repoCache,
+        cacheDir = settings.renovateCacheDir,
+        launcher = settings.runnerSocket?.let { RunnerRenovateLauncher(it) } ?: LocalRenovateLauncher(),
+        metrics = metrics,
+    )
 
 /** The GitHub App for GitHub runs when it's configured, the platform tokens otherwise. */
 internal fun workerCredentials(settings: WorkerSettings, gitHubApp: GitHubApp?): WorkerCredentials {
@@ -163,38 +198,38 @@ fun main() {
 
     val gitHubApp = GitHubAppConfig.fromEnv()?.let(::GitHubApp)
     settings.repoCache.requireSingleTenant(multiTenant = gitHubApp != null)
-    gitHubApp?.let { runBlocking { it.allowList.resolveLogins() } }
+    val backgroundScope = CoroutineScope(SupervisorJob())
+    // Resolve allow-list logins asynchronously so GitHub API slowness/outages never block /healthz startup.
+    gitHubApp?.let { app -> backgroundScope.launch { app.allowList.resolveLogins() } }
     val credentials = workerCredentials(settings, gitHubApp)
 
     val workspaceCleaner = WorkspaceCleaner(settings.renovateBaseDir, settings.renovateCacheDir)
     runBlocking { workspaceCleaner.purgeAll() }
 
-    val cliExecutor = cliExecutor(settings)
+    val metrics = WorkerMetrics()
+    val cliExecutor = cliExecutor(settings, metrics)
     if (settings.runnerSocket == null) {
         logger.warn("No RUNNER_SOCKET: Renovate must be installed in this container, and can read its secrets")
     }
 
-    val backends = WorkerBackends(
-        connectNats = {
-            WorkerBackends.connectNats(
-                url = settings.natsUrl,
-                config = natsConfig,
-                repoCache = settings.repoCache.natsConfig(natsConfig),
-                cacheDir = settings.renovateCacheDir,
-            )
-        },
-        connectValkey = { WorkerBackends.connectValkey(valkeyConfig, settings.throttle) },
-    )
+    val backends = workerBackends(settings, natsConfig, valkeyConfig)
     backends.startAsync()
 
-    val finished = serveWorker(
+    val isWorkerReady: suspend () -> Boolean = {
+        val runnerHealthy = settings.runnerSocket?.let { Files.exists(it) } ?: true
+        runnerHealthy && backends.isReady()
+    }
+
+    val exitCode = serveWorkerWithExitCode(
         settings = settings,
-        readinessCheck = backends::isReady,
-        presence = warmPresence(settings, backends),
+        readinessCheck = isWorkerReady,
+        presence = warmPresence(settings, backends, isWorkerReady),
         onStopped = {
-            backends.close()
-            gitHubApp?.close()
+            backgroundScope.cancel()
+            val _ = runCatching { backends.close() }
+            val _ = runCatching { gitHubApp?.close() }
         },
+        metrics = metrics,
     ) { onFinished ->
         WorkerDaemon(
             platforms = settings.platforms,
@@ -205,21 +240,40 @@ fun main() {
             jobUseCase(settings, backends.awaitPorts(), credentials, cliExecutor, workspaceCleaner)
         }
     }
-    if (finished) {
-        logger.info("Worker finished; exiting")
-        exitProcess(0)
+    if (exitCode != null) {
+        logger.info("Worker finished (exitCode={}); exiting", exitCode)
+        exitProcess(exitCode)
     }
 }
 
+private fun workerBackends(
+    settings: WorkerSettings,
+    natsConfig: NatsConfig,
+    valkeyConfig: ValkeyConfig,
+): WorkerBackends = WorkerBackends(
+    connectNats = {
+        WorkerBackends.connectNats(
+            url = settings.natsUrl,
+            config = natsConfig,
+            repoCache = settings.repoCache.natsConfig(natsConfig),
+            cacheDir = settings.renovateCacheDir,
+        )
+    },
+    connectValkey = { WorkerBackends.connectValkey(valkeyConfig, settings.throttle) },
+)
+
 /** A daemon-mode worker tells the Job dispatcher it's ready; a burst Job pod drains and exits instead. */
-internal fun warmPresence(settings: WorkerSettings, backends: WorkerBackends): WarmPresence? =
-    if (settings.idleTimeout.isPositive()) {
-        null
-    } else {
-        WarmPresence(settings.jobConfig.heartbeatInterval, settings.jobConfig.lockTtl) {
-            backends.awaitPorts().warmWorkers
-        }
+internal fun warmPresence(
+    settings: WorkerSettings,
+    backends: WorkerBackends,
+    isHealthy: suspend () -> Boolean = backends::isReady,
+): WarmPresence? = if (settings.idleTimeout.isPositive()) {
+    null
+} else {
+    WarmPresence(settings.jobConfig.heartbeatInterval, settings.jobConfig.lockTtl, isHealthy = isHealthy) {
+        backends.awaitPorts().warmWorkers
     }
+}
 
 internal fun jobUseCase(
     settings: WorkerSettings,
