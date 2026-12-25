@@ -81,12 +81,12 @@ class RetryingJobQueuePublisherTest {
             retrying.publish(sampleEvent)
         }
 
-        assertEquals(listOf(100.milliseconds, 200.milliseconds, 400.milliseconds), recordedDelays)
-        coVerify(exactly = 4) { delegate.publish(sampleEvent) }
+        assertEquals(listOf(100.milliseconds, 200.milliseconds), recordedDelays)
+        coVerify(exactly = 3) { delegate.publish(sampleEvent) }
     }
 
     @Test
-    fun `caps final retry delay to remaining budget`() = runTest {
+    fun `stops retrying once next backoff would leave no budget for another attempt`() = runTest {
         val delegate = mockk<JobQueuePublisher>()
         coEvery { delegate.publishToDeadLetter(sampleEvent) } throws IOException("NATS DLQ failure")
 
@@ -107,7 +107,8 @@ class RetryingJobQueuePublisherTest {
             retrying.publishToDeadLetter(sampleEvent)
         }
 
-        assertEquals(listOf(200.milliseconds, 300.milliseconds), recordedDelays)
+        assertEquals(listOf(200.milliseconds), recordedDelays)
+        coVerify(exactly = 2) { delegate.publishToDeadLetter(sampleEvent) }
     }
 
     @Test

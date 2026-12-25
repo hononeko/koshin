@@ -85,6 +85,14 @@ class EncryptionKeyTest {
 
         val blank = assertThrows<IllegalArgumentException> { EncryptionKey.load(keyFile(" \n").toString()) }
         assertTrue(blank.message!!.endsWith("is blank"), blank.message)
+
+        val privateKey = """
+            -----BEGIN PGP PRIVATE KEY BLOCK-----
+            secret
+            -----END PGP PRIVATE KEY BLOCK-----
+        """.trimIndent()
+        assertThrows<IllegalArgumentException> { EncryptionKey.load(keyFile(privateKey).toString()) }
+        assertThrows<IllegalArgumentException> { EncryptionKey.load(keyFile("not a pgp key").toString()) }
     }
 
     @Test

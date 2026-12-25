@@ -50,8 +50,24 @@ class AppBotLogin(
  * a source that knows a repository's installation wins.
  */
 class CompositeRepositoryDiscovery(private val sources: List<RepositoryDiscoveryPort>) : RepositoryDiscoveryPort {
+    private val logger = LoggerFactory.getLogger(CompositeRepositoryDiscovery::class.java)
+
     override suspend fun discover(): List<RepoTarget> {
-        val targets = sources.flatMap { it.discover() }
+        val targets = mutableListOf<RepoTarget>()
+        var lastError: Exception? = null
+        var succeeded = 0
+        for (source in sources) {
+            try {
+                targets += source.discover()
+                succeeded++
+            } catch (e: CancellationException) {
+                throw e
+            } catch (@Suppress("TooGenericExceptionCaught") e: Exception) {
+                logger.warn("Repository discovery source {} failed; continuing with remaining sources", source, e)
+                lastError = e
+            }
+        }
+        if (succeeded == 0 && lastError != null) throw lastError
         val withInstallation = targets.filter { it.installationId != null }.associateBy { it.repo }
         return targets.map { withInstallation[it.repo] ?: it }.distinctBy { it.repo }
     }

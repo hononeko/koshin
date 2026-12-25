@@ -21,6 +21,7 @@ internal class ProxyRouteHandler(
     private val ingestUseCase: IngestWebhookUseCase,
     private val discoveryPort: RepositoryDiscoveryPort?,
     private val gitHubApp: ProxyGitHubApp = ProxyGitHubApp(),
+    private val metrics: ProxyMetrics = ProxyMetrics(),
 ) {
     private val logger = LoggerFactory.getLogger(ProxyRouteHandler::class.java)
 
@@ -30,22 +31,36 @@ internal class ProxyRouteHandler(
             return
         }
 
-        val payloadBytes = call.receiveBoundedBytes(config.maxRequestBodyBytes) ?: return
         val signatureHeader = call.request.header("X-Hub-Signature-256")
-        if (!SignatureVerifier.verifyGitHubSignature(payloadBytes, signatureHeader, config.githubWebhookSecret)) {
-            logger.warn("Rejected GitHub webhook due to invalid or missing X-Hub-Signature-256")
+        val deliveryIdHeader = call.request.header("X-GitHub-Delivery")
+        if (config.githubWebhookSecret.isNullOrBlank() ||
+            !SignatureVerifier.isValidGitHubSignatureFormat(signatureHeader)
+        ) {
+            logger.warn(
+                "Rejected GitHub webhook (delivery={}) due to missing secret or malformed X-Hub-Signature-256",
+                deliveryIdHeader,
+            )
+            metrics.recordWebhook("github", "rejected")
             call.respond(HttpStatusCode.Forbidden, ErrorResponse("Invalid webhook signature"))
         } else {
-            val eventHeader = call.request.header("X-GitHub-Event")
-            val deliveryIdHeader = call.request.header("X-GitHub-Delivery")
-            val rawPayload = payloadBytes.toString(Charsets.UTF_8)
-
-            processWebhookDecision(
-                call = call,
-                platform = Platform.GITHUB,
-                deliveryId = deliveryIdHeader,
-                decision = eventFilter.evaluateGitHub(eventHeader, rawPayload),
-            )
+            val payloadBytes = call.receiveBoundedBytes(config.maxRequestBodyBytes) ?: return
+            if (!SignatureVerifier.verifyGitHubSignature(payloadBytes, signatureHeader, config.githubWebhookSecret)) {
+                logger.warn(
+                    "Rejected GitHub webhook (delivery={}) due to invalid X-Hub-Signature-256",
+                    deliveryIdHeader,
+                )
+                metrics.recordWebhook("github", "rejected")
+                call.respond(HttpStatusCode.Forbidden, ErrorResponse("Invalid webhook signature"))
+            } else {
+                val eventHeader = call.request.header("X-GitHub-Event")
+                val rawPayload = payloadBytes.toString(Charsets.UTF_8)
+                processWebhookDecision(
+                    call = call,
+                    platform = Platform.GITHUB,
+                    deliveryId = deliveryIdHeader,
+                    decision = eventFilter.evaluateGitHub(eventHeader, rawPayload),
+                )
+            }
         }
     }
 
@@ -58,6 +73,7 @@ internal class ProxyRouteHandler(
         val tokenHeader = call.request.header("X-Gitlab-Token")
         if (!SignatureVerifier.verifyGitLabToken(tokenHeader, config.gitlabWebhookSecret)) {
             logger.warn("Rejected GitLab webhook due to invalid or missing X-Gitlab-Token")
+            metrics.recordWebhook("gitlab", "rejected")
             call.respond(HttpStatusCode.Forbidden, ErrorResponse("Invalid webhook token"))
         } else {
             val payloadBytes = call.receiveBoundedBytes(config.maxRequestBodyBytes) ?: return
@@ -87,9 +103,24 @@ internal class ProxyRouteHandler(
         val targets = resolveTriggerRepositories(call, rawBody)
         if (targets != null) {
             // Accounts that may not use the GitHub App get no runs, whoever asks
-            enqueueScheduledRepositories(call, gitHubApp.resolveTargets(targets))
+            val resolved = resolveGitHubTargets(call, targets)
+            if (resolved != null) {
+                enqueueScheduledRepositories(call, resolved)
+            }
         }
     }
+
+    @Suppress("TooGenericExceptionCaught")
+    private suspend fun resolveGitHubTargets(call: ApplicationCall, targets: List<RepoTarget>): List<RepoTarget>? =
+        try {
+            gitHubApp.resolveTargets(targets)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.error("Failed to resolve trigger targets", e)
+            call.respond(HttpStatusCode.ServiceUnavailable, ErrorResponse("Target resolution failed"))
+            null
+        }
 
     private suspend fun processWebhookDecision(
         call: ApplicationCall,
@@ -99,10 +130,12 @@ internal class ProxyRouteHandler(
     ) {
         when (decision) {
             is WebhookDecision.Malformed -> {
+                metrics.recordWebhook(platform.name, "malformed")
                 call.respond(HttpStatusCode.BadRequest, ErrorResponse(decision.reason))
             }
 
             is WebhookDecision.Ignore -> {
+                metrics.recordWebhook(platform.name, "ignored")
                 logger.debug("Filtered {} webhook (delivery={}): {}", platform, deliveryId, decision.reason)
                 call.respond(
                     HttpStatusCode.Accepted,
@@ -174,25 +207,47 @@ internal class ProxyRouteHandler(
                 triggerReason = TriggerReason.WEBHOOK,
                 installationId = installationId,
             )
-            val response = when (result.decision) {
-                EnqueueDecision.ENQUEUE -> WebhookResponse(
-                    status = "accepted",
-                    enqueued = true,
-                    deliveryId = result.event.deliveryId,
-                )
-
-                EnqueueDecision.ALREADY_QUEUED -> coalesced(result.event.deliveryId, "a job is already queued")
-
-                EnqueueDecision.MARKED_DIRTY -> coalesced(result.event.deliveryId, "a run is in progress")
-            }
+            val response = recordWebhookOutcome(validatedRepo, result.decision, result.event.deliveryId)
             call.respond(HttpStatusCode.Accepted, response)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            metrics.recordWebhook(platform.name, "error")
             logger.error("Failed to publish {} webhook job for {}", platform, validatedRepo.repository, e)
             call.respond(HttpStatusCode.ServiceUnavailable, ErrorResponse("Queue unavailable"))
         }
     }
+
+    private fun recordWebhookOutcome(repo: RepoRef, decision: EnqueueDecision, deliveryId: String): WebhookResponse =
+        when (decision) {
+            EnqueueDecision.ENQUEUE -> {
+                metrics.recordWebhook(repo.platform.name, "enqueued")
+                logger.info("Enqueued {} webhook for {} (delivery={})", repo.platform, repo.repository, deliveryId)
+                WebhookResponse(status = "accepted", enqueued = true, deliveryId = deliveryId)
+            }
+
+            EnqueueDecision.ALREADY_QUEUED -> {
+                metrics.recordWebhook(repo.platform.name, "already_queued")
+                logger.info(
+                    "Coalesced {} webhook for {} (delivery={}): already queued",
+                    repo.platform,
+                    repo.repository,
+                    deliveryId,
+                )
+                coalesced(deliveryId, "a job is already queued")
+            }
+
+            EnqueueDecision.MARKED_DIRTY -> {
+                metrics.recordWebhook(repo.platform.name, "marked_dirty")
+                logger.info(
+                    "Coalesced {} webhook for {} (delivery={}): marked dirty for follow-up",
+                    repo.platform,
+                    repo.repository,
+                    deliveryId,
+                )
+                coalesced(deliveryId, "a run is in progress")
+            }
+        }
 
     private fun coalesced(deliveryId: String, reason: String) =
         WebhookResponse(status = "coalesced", enqueued = false, deliveryId = deliveryId, reason = reason)

@@ -18,6 +18,7 @@ import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.ApplicationStopped
+import io.ktor.server.application.ApplicationStopping
 import io.ktor.server.application.install
 import io.ktor.server.engine.EmbeddedServer
 import io.ktor.server.engine.connector
@@ -35,6 +36,7 @@ import io.ktor.utils.io.readBuffer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.io.readByteArray
 import kotlinx.serialization.Serializable
@@ -42,6 +44,7 @@ import kotlinx.serialization.json.Json
 import org.slf4j.LoggerFactory
 import org.slf4j.bridge.SLF4JBridgeHandler
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 
 private val logger = LoggerFactory.getLogger("dev.hononeko.koshin.proxy.Application")
 
@@ -85,19 +88,21 @@ fun Application.proxyModule(
     coordination: RepoCoordinationPort? = null,
     ingestObserver: IngestObserver = LoggingIngestObserver(),
     encryptionKey: EncryptionKey? = null,
+    metrics: ProxyMetrics = ProxyMetrics(),
 ) {
     val ingestUseCase = IngestWebhookUseCase(
         publisher = RetryingJobQueuePublisher(
             delegate = publisher,
             baseDelay = config.publishRetryBaseDelay,
             maxTotalDelay = config.publishRetryBudget,
+            jitterFraction = PUBLISH_RETRY_JITTER,
         ),
         coordination = coordination,
         config = config.ingest,
         observer = ingestObserver,
     )
     val eventFilter = WebhookEventFilter(config.botLogins, ProxyJson, gitHubApp.botLogins)
-    val routeHandler = ProxyRouteHandler(config, eventFilter, ingestUseCase, discoveryPort, gitHubApp)
+    val routeHandler = ProxyRouteHandler(config, eventFilter, ingestUseCase, discoveryPort, gitHubApp, metrics)
 
     install(ContentNegotiation) {
         json(ProxyJson)
@@ -114,6 +119,11 @@ fun Application.proxyModule(
             } else {
                 call.respond(HttpStatusCode.ServiceUnavailable, HealthResponse(status = "not_ready"))
             }
+        }
+
+        get("/metrics") {
+            val failOpen = (ingestObserver as? LoggingIngestObserver)?.failOpenCount ?: 0L
+            call.respondText(metrics.render(failOpen), ProxyMetrics.CONTENT_TYPE)
         }
 
         post("/webhooks/github") {
@@ -159,7 +169,7 @@ suspend fun ApplicationCall.receiveBoundedBytes(maxBytes: Int): ByteArray? {
         respond(HttpStatusCode.PayloadTooLarge, ErrorResponse("Request body exceeds maximum size of $maxBytes bytes"))
         null
     } else {
-        val packet = receiveChannel().readBuffer((maxBytes + 1).toLong())
+        val packet = receiveChannel().readBuffer(maxBytes.toLong() + 1L)
         val bytes = packet.readByteArray()
         if (bytes.size > maxBytes) {
             respond(
@@ -189,6 +199,8 @@ class ProxyGitHubApp(
     val usesInstallations: Boolean = false,
 )
 
+private const val PUBLISH_RETRY_JITTER = 0.2
+
 @Suppress("LongParameterList") // The server's wiring: every parameter but the first two has a default
 fun createProxyServer(
     config: ProxyConfig,
@@ -199,6 +211,7 @@ fun createProxyServer(
     gitHubApp: ProxyGitHubApp = ProxyGitHubApp(),
     coordination: RepoCoordinationPort? = null,
     encryptionKey: EncryptionKey? = null,
+    metrics: ProxyMetrics = ProxyMetrics(),
 ): EmbeddedServer<NettyApplicationEngine, NettyApplicationEngine.Configuration> = embeddedServer(
     factory = Netty,
     configure = {
@@ -221,6 +234,7 @@ fun createProxyServer(
             gitHubApp = gitHubApp,
             coordination = coordination,
             encryptionKey = encryptionKey,
+            metrics = metrics,
         )
     },
 )
@@ -254,12 +268,15 @@ fun main() {
     )
     natsLifecycle.startAsync()
 
+    val stopping = AtomicBoolean(false)
+    val metrics = ProxyMetrics()
     val appScope = CoroutineScope(SupervisorJob())
-    val dispatcher = workerDispatcher(proxyConfig, valkey, natsLifecycle)
+    val (dispatcher, burstWorkers) = workerDispatcher(proxyConfig, valkey, natsLifecycle, metrics)
     dispatcher?.start(appScope)
 
     val gitHubApp = GitHubAppConfig.fromEnv()?.let(::GitHubApp)
-    gitHubApp?.let { runBlocking { it.allowList.resolveLogins() } }
+    // Resolve allow-list logins asynchronously so GitHub API slowness/outages never block /healthz startup.
+    gitHubApp?.let { app -> appScope.launch { app.allowList.resolveLogins() } }
     val botLogin = gitHubApp?.let { app -> AppBotLogin(app::botLogin).also { it.start(appScope) } }
     val discovery = CompositeRepositoryDiscovery.of(
         listOfNotNull(gitHubApp?.discovery(), proxyConfig.sweepRepositoriesFile?.let(::StaticFileRepositoryDiscovery)),
@@ -269,33 +286,44 @@ fun main() {
         config = proxyConfig,
         publisher = dispatcher?.let { WakingPublisher(natsLifecycle, it::wake) } ?: natsLifecycle,
         discoveryPort = discovery,
-        readinessCheck = natsLifecycle::isReady,
+        readinessCheck = { !stopping.get() && natsLifecycle.isReady() },
         onStop = {
-            runBlocking { dispatcher?.stop() }
+            val _ = runCatching { runBlocking { dispatcher?.stop() } }
             appScope.cancel()
-            gitHubApp?.close()
-            natsLifecycle.close()
-            valkey.close()
+            val _ = runCatching { burstWorkers?.close() }
+            val _ = runCatching { gitHubApp?.close() }
+            val _ = runCatching { natsLifecycle.close() }
+            val _ = runCatching { valkey.close() }
         },
-        gitHubApp = ProxyGitHubApp(
-            botLogins = { listOfNotNull(botLogin?.get()) },
-            onInstallationGone = { gitHubApp?.forgetInstallation(it) },
-            // Only with an allow-list: unset, every account is served
-            policy = gitHubApp?.allowList?.takeUnless { it.allowsAll },
-            onDisallowedInstallation = { id, account ->
-                gitHubApp?.applyDisallowedAction(id, AccountInfo(account.id, account.login))
-            },
-            resolveTargets = { targets -> gitHubApp?.resolve(targets) ?: targets },
-            usesInstallations = gitHubApp != null,
-        ),
+        gitHubApp = proxyGitHubApp(gitHubApp, botLogin),
         coordination = valkey.coordination,
         encryptionKey = encryptionKey,
-    ).start(wait = true)
+        metrics = metrics,
+    ).apply {
+        monitor.subscribe(ApplicationStopping) { stopping.set(true) }
+    }.start(wait = true)
 }
 
+private fun proxyGitHubApp(gitHubApp: GitHubApp?, botLogin: AppBotLogin?): ProxyGitHubApp = ProxyGitHubApp(
+    botLogins = { listOfNotNull(botLogin?.get()) },
+    onInstallationGone = { gitHubApp?.forgetInstallation(it) },
+    // Only with an allow-list: unset, every account is served
+    policy = gitHubApp?.allowList?.takeUnless { it.allowsAll },
+    onDisallowedInstallation = { id, account ->
+        gitHubApp?.applyDisallowedAction(id, AccountInfo(account.id, account.login))
+    },
+    resolveTargets = { targets -> gitHubApp?.resolve(targets) ?: targets },
+    usesInstallations = gitHubApp != null,
+)
+
 /** The burst-worker dispatcher when `WORKER_DISPATCHER_ENABLED`, talking to this pod's Kubernetes API. */
-private fun workerDispatcher(config: ProxyConfig, valkey: ProxyValkey, nats: ProxyNatsLifecycle): WorkerDispatcher? {
-    val dispatch = config.dispatcher.takeIf { it.enabled } ?: return null
+private fun workerDispatcher(
+    config: ProxyConfig,
+    valkey: ProxyValkey,
+    nats: ProxyNatsLifecycle,
+    metrics: ProxyMetrics,
+): Pair<WorkerDispatcher?, AutoCloseable?> {
+    val dispatch = config.dispatcher.takeIf { it.enabled } ?: return null to null
     val burstWorkers = KubernetesBurstWorkers(
         api = KubernetesApi.inCluster(),
         namespace = dispatch.namespace ?: KubernetesApi.inClusterNamespace(),
@@ -303,5 +331,12 @@ private fun workerDispatcher(config: ProxyConfig, valkey: ProxyValkey, nats: Pro
         activeDeadline = dispatch.jobActiveDeadline,
         ttlAfterFinished = dispatch.jobTtlAfterFinished,
     )
-    return WorkerDispatcher(dispatch, config.platforms, valkey::dispatchPorts, nats.queueDepth, burstWorkers)
+    return WorkerDispatcher(
+        dispatch,
+        config.platforms,
+        valkey::dispatchPorts,
+        nats.queueDepth,
+        burstWorkers,
+        metrics = metrics,
+    ) to burstWorkers
 }

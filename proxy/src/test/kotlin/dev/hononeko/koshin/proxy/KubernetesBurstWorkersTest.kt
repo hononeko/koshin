@@ -91,7 +91,10 @@ class KubernetesBurstWorkersTest {
 
         val list = requests.last()
         assertEquals("/apis/batch/v1/namespaces/koshin/jobs", list.url.encodedPath)
-        assertEquals("koshin.hononeko.dev/pod-template-uid=pt-uid-1", list.url.parameters["labelSelector"])
+        assertEquals(
+            "koshin.hononeko.dev/worker-mode=burst,koshin.hononeko.dev/pod-template-name=koshin-worker",
+            list.url.parameters["labelSelector"],
+        )
         assertEquals("Bearer token-0", requests.first().headers[HttpHeaders.Authorization])
         assertEquals("Bearer token-1", list.headers[HttpHeaders.Authorization], "the token is read for every request")
     }
@@ -110,6 +113,7 @@ class KubernetesBurstWorkersTest {
         assertEquals("koshin-worker-", metadata["generateName"]!!.jsonPrimitive.content)
         val labels = metadata["labels"]!!.jsonObject
         assertEquals("burst", labels["koshin.hononeko.dev/worker-mode"]!!.jsonPrimitive.content)
+        assertEquals("koshin-worker", labels["koshin.hononeko.dev/pod-template-name"]!!.jsonPrimitive.content)
         assertEquals("pt-uid-1", labels["koshin.hononeko.dev/pod-template-uid"]!!.jsonPrimitive.content)
         assertEquals("koshin", labels["app.kubernetes.io/instance"]!!.jsonPrimitive.content)
         val owner = metadata["ownerReferences"]!!.jsonArray.single().jsonObject

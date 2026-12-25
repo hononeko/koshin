@@ -11,6 +11,9 @@ object SignatureVerifier {
     private const val SHA256_HEX_LENGTH = 64
     private const val BEARER_PREFIX = "Bearer "
 
+    fun isValidGitHubSignatureFormat(signatureHeader: String?): Boolean =
+        extractGitHubSignatureBytes(signatureHeader) != null
+
     fun verifyGitHubSignature(payload: ByteArray, signatureHeader: String?, secret: String?): Boolean {
         val secretBytes = secret?.takeIf { it.isNotBlank() }?.toByteArray(Charsets.UTF_8)
         val providedBytes = extractGitHubSignatureBytes(signatureHeader)

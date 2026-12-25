@@ -13,16 +13,20 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.slf4j.LoggerFactory
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 
 /** The proxy's worker dispatcher; off outside Kubernetes (`WORKER_DISPATCHER_ENABLED`). */
 data class DispatcherConfig(
@@ -52,8 +56,16 @@ data class DispatcherConfig(
         require(maxRunsGlobal >= 1) { "MAX_CONCURRENT_RUNS_GLOBAL must be at least 1: $maxRunsGlobal" }
         require(minWarmWorkers in 0..maxWorkers) { "MIN_WARM_WORKERS must be in 0..$maxWorkers: $minWarmWorkers" }
         require(interval.isPositive() && interval.isFinite()) { "interval must be positive: $interval" }
-        require(jobActiveDeadline.inWholeSeconds >= 1) { "jobActiveDeadline must be at least 1s: $jobActiveDeadline" }
-        require(!jobTtlAfterFinished.isNegative()) { "jobTtlAfterFinished cannot be negative: $jobTtlAfterFinished" }
+        require(jobActiveDeadline.isFinite() && jobActiveDeadline.inWholeSeconds >= 1) {
+            "jobActiveDeadline must be finite and at least 1s: $jobActiveDeadline"
+        }
+        require(
+            jobTtlAfterFinished.isFinite() &&
+                !jobTtlAfterFinished.isNegative() &&
+                jobTtlAfterFinished.inWholeSeconds <= Int.MAX_VALUE,
+        ) {
+            "jobTtlAfterFinished must be finite, non-negative, and fit in int32 seconds: $jobTtlAfterFinished"
+        }
     }
 
     /** Outlives two missed renewals, so a slow reconciliation doesn't hand leadership over. */
@@ -85,9 +97,11 @@ class WorkerDispatcher(
     private val queueDepth: QueueDepthPort,
     private val burstWorkers: BurstWorkerPort,
     private val holderId: String = "proxy-${UUID.randomUUID()}",
+    private val metrics: ProxyMetrics = ProxyMetrics(),
 ) {
     private val logger = LoggerFactory.getLogger(WorkerDispatcher::class.java)
     private val wakeups = Channel<Unit>(Channel.CONFLATED)
+    private val loopJob = AtomicReference<Job?>(null)
 
     @Volatile
     var isLeader: Boolean = false
@@ -98,27 +112,63 @@ class WorkerDispatcher(
         wakeups.trySend(Unit)
     }
 
-    fun start(scope: CoroutineScope): Job = scope.launch {
-        logger.info("Dispatching burst workers from PodTemplate {} as {}", config.podTemplateName, holderId)
-        while (isActive) {
-            reconcileQuietly()
-            withTimeoutOrNull(config.interval) { wakeups.receive() }
+    fun start(scope: CoroutineScope): Job {
+        val job = scope.launch {
+            logger.info("Dispatching burst workers from PodTemplate {} as {}", config.podTemplateName, holderId)
+            while (isActive) {
+                val started = TimeSource.Monotonic.markNow()
+                val ok = reconcileQuietly()
+                if (!ok) {
+                    // Back off without letting webhook wakeups spin against a failing K8s/Valkey API.
+                    delay(config.interval)
+                } else {
+                    val remaining = config.interval - started.elapsedNow()
+                    if (remaining.isPositive()) {
+                        withTimeoutOrNull(remaining) { wakeups.receive() }
+                    }
+                }
+            }
         }
+        loopJob.getAndSet(job)?.cancel()
+        return job
     }
 
     /** One reconciliation if this replica leads; `null` if it doesn't or Valkey isn't connected. */
     suspend fun reconcileOnce(): DispatchResult? {
         val ports = valkey()?.takeIf { it.leader.acquireOrRenew(holderId, config.leaseTtl) }
         lead(ports != null)
-        if (ports == null) return null
+        if (ports == null) {
+            metrics.recordDispatch(isLeader = false)
+            return null
+        }
+        // Renew the lease right before creating Jobs so a slow depth/Job-list step cannot cause split-brain spawning.
+        val guardedBurstWorkers = object : BurstWorkerPort {
+            override suspend fun active(): Int = burstWorkers.active()
+
+            override suspend fun start(count: Int) {
+                if (count <= 0) return
+                if (!ports.leader.acquireOrRenew(holderId, config.leaseTtl)) {
+                    lead(false)
+                    logger.warn("Lost dispatcher lease before starting {} burst worker(s); skipping", count)
+                    return
+                }
+                burstWorkers.start(count)
+            }
+        }
         val useCase = DispatchWorkersUseCase(
             queueDepth = queueDepth,
             throttle = ports.throttle,
             warmWorkers = ports.warmWorkers,
-            burstWorkers = burstWorkers,
+            burstWorkers = guardedBurstWorkers,
             config = config.dispatch(platforms),
         ) { e -> logger.warn("Can't count warm workers; assuming {}", config.minWarmWorkers, e) }
         return useCase.reconcile().also { result ->
+            metrics.recordDispatch(
+                isLeader = isLeader,
+                desired = result.desiredWorkers,
+                warm = result.warmWorkers,
+                started = result.started,
+            )
             if (result.started > 0) {
                 logger.atInfo()
                     .addKeyValue("desiredWorkers", result.desiredWorkers)
@@ -128,14 +178,14 @@ class WorkerDispatcher(
         }
     }
 
-    private suspend fun reconcileQuietly() {
-        try {
-            reconcileOnce()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (@Suppress("TooGenericExceptionCaught") e: Exception) {
-            logger.warn("Worker dispatch failed; retrying in {}", config.interval, e)
-        }
+    private suspend fun reconcileQuietly(): Boolean = try {
+        reconcileOnce()
+        true
+    } catch (e: CancellationException) {
+        throw e
+    } catch (@Suppress("TooGenericExceptionCaught") e: Exception) {
+        logger.warn("Worker dispatch failed; retrying in {}", config.interval, e)
+        false
     }
 
     private fun lead(leading: Boolean) {
@@ -145,8 +195,9 @@ class WorkerDispatcher(
         isLeader = leading
     }
 
-    /** Hands the lease over at once instead of letting it expire. */
+    /** Stops the reconciliation loop first, then hands the lease over so the loop cannot re-acquire it. */
     suspend fun stop() {
+        loopJob.getAndSet(null)?.cancelAndJoin()
         if (!isLeader) return
         withContext(NonCancellable) {
             try {
