@@ -48,6 +48,17 @@ valkey:
     maxmemory-policy noeviction
     appendonly yes
     appendfsync everysec
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    # Headroom above maxmemory (64mb) for BGREWRITEAOF fork copy-on-write and replication buffers
+    limits:
+      memory: 256Mi
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: DoNotSchedule
   podDisruptionBudget:
     enabled: true
     maxUnavailable: 1
@@ -55,6 +66,10 @@ valkey:
     enabled: true
     existingSecret: "{{ .Release.Name }}-valkey-sentinel"
     passwordKey: sentinel
+    topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: DoNotSchedule
     podDisruptionBudget:
       enabled: true
       maxUnavailable: 1

@@ -15,6 +15,9 @@ spec:
     spec:
       backoffLimit: 3
       activeDeadlineSeconds: 300
+      {{- if not (kindIs "invalid" .Values.sweeper.ttlSecondsAfterFinished) }}
+      ttlSecondsAfterFinished: {{ .Values.sweeper.ttlSecondsAfterFinished }}
+      {{- end }}
       template:
         metadata:
           labels:
@@ -22,6 +25,7 @@ spec:
         spec:
           restartPolicy: OnFailure
           automountServiceAccountToken: false
+          enableServiceLinks: false
           {{- with .Values.imagePullSecrets }}
           imagePullSecrets:
             {{- toYaml . | nindent 12 }}
@@ -40,21 +44,14 @@ spec:
                     secretKeyRef:
                       name: {{ include "koshin.proxySecretName" . }}
                       key: INTERNAL_TRIGGER_TOKEN
-              command: ["curl"]
+              # Pass the bearer token via stdin (`curl -K -`) so it never appears in /proc/<pid>/cmdline
+              command: ["/bin/sh", "-c"]
               args:
-                - -fsS
-                - --retry=5
-                - --retry-all-errors
-                - --max-time=60
-                - -X
-                - POST
-                - http://{{ include "koshin.fullname" . }}-proxy.{{ .Release.Namespace }}.svc:{{ .Values.proxy.service.port }}/api/v1/trigger
-                - -H
-                - "Authorization: Bearer $(INTERNAL_TRIGGER_TOKEN)"
-                - -H
-                - "Content-Type: application/json"
-                - -d
-                - '{"discover": true}'
+                - >-
+                  printf 'header = "Authorization: Bearer %s"\n' "$INTERNAL_TRIGGER_TOKEN" |
+                  curl -fsS --retry=5 --retry-all-errors --max-time=60 -X POST
+                  -K - -H "Content-Type: application/json" -d '{"discover": true}'
+                  http://{{ include "koshin.fullname" . }}-proxy.{{ .Release.Namespace }}.svc:{{ .Values.proxy.service.port }}/api/v1/trigger
               resources:
                 {{- toYaml .Values.sweeper.resources | nindent 16 }}
               securityContext:

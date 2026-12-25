@@ -21,8 +21,9 @@ metadata:
 spec:
   restartPolicy: {{ .restartPolicy }}
   serviceAccountName: {{ include "koshin.fullname" $ctx }}-worker
-  # Workers never call the Kubernetes API: no container gets a token
+  # Workers never call the Kubernetes API, and Renovate must not receive injected K8s service-link env vars
   automountServiceAccountToken: false
+  enableServiceLinks: false
   terminationGracePeriodSeconds: {{ $ctx.Values.worker.terminationGracePeriodSeconds }}
   {{- with $ctx.Values.imagePullSecrets }}
   imagePullSecrets:
@@ -55,7 +56,7 @@ spec:
       resources:
         {{- toYaml $ctx.Values.worker.runnerInit.resources | nindent 8 }}
       securityContext:
-        {{- toYaml $ctx.Values.worker.securityContext | nindent 8 }}
+        {{- toYaml (merge (dict) $ctx.Values.worker.securityContext (dict "readOnlyRootFilesystem" true)) | nindent 8 }}
       volumeMounts:
         - name: runner-bin
           mountPath: /opt/koshin-dist
@@ -69,10 +70,13 @@ spec:
       {{- end }}
       restartPolicy: Always
       # containerbase's entrypoint, without Renovate's, which would take a missing runner for a repository name
-      command: ["/usr/local/sbin/docker-entrypoint.sh", "/opt/koshin/bin/koshin-runner"]
+      command: ["/bin/sh", "-c", "mkdir -p /tmp/renovate/tmp && exec /usr/local/sbin/docker-entrypoint.sh /opt/koshin/bin/koshin-runner"]
       env:
         - name: RUNNER_SOCKET
           value: {{ include "koshin.runnerSocket" $ctx }}
+        # Ephemeral temp dir under /tmp/renovate, wiped after every run by WorkspaceCleaner
+        - name: TMPDIR
+          value: /tmp/renovate/tmp
       startupProbe:
         exec:
           command: ["test", "-S", {{ include "koshin.runnerSocket" $ctx | quote }}]
@@ -152,8 +156,10 @@ spec:
       resources:
         {{- toYaml $ctx.Values.worker.resources | nindent 8 }}
       securityContext:
-        {{- toYaml $ctx.Values.worker.securityContext | nindent 8 }}
+        {{- toYaml (merge (dict) $ctx.Values.worker.securityContext (dict "readOnlyRootFilesystem" true)) | nindent 8 }}
       volumeMounts:
+        - name: worker-tmp
+          mountPath: /tmp
         - name: renovate
           mountPath: /tmp/renovate
         # Connecting needs no write access
@@ -162,6 +168,9 @@ spec:
           readOnly: true
         {{- with include "koshin.githubAppVolumeMount" $ctx }}{{ . | nindent 8 }}{{- end }}
   volumes:
+    - name: worker-tmp
+      emptyDir:
+        sizeLimit: 64Mi
     # Per-run workspaces, deleted after each run and purged at startup
     - name: renovate
       emptyDir:

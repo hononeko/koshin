@@ -38,6 +38,7 @@ spec:
       serviceAccountName: {{ include "koshin.fullname" . }}-proxy
       # The worker dispatcher gets a short-lived token (kube-api-access) instead
       automountServiceAccountToken: false
+      enableServiceLinks: false
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}

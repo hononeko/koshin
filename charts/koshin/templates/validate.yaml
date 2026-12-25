@@ -33,6 +33,15 @@
 {{- if le (int .Values.worker.config.dirtyTtlSeconds) (mul (int .Values.worker.config.cliTimeoutMinutes) 60) }}
 {{- fail "worker.config.dirtyTtlSeconds must exceed worker.config.cliTimeoutMinutes" }}
 {{- end }}
+{{- if and (gt (int .Values.valkeySettings.lockReplicaAckTimeoutMs) 0) (ge (int .Values.valkeySettings.lockReplicaAckTimeoutMs) (mul (int .Values.valkeySettings.commandTimeoutSeconds) 1000)) }}
+{{- fail "valkeySettings.lockReplicaAckTimeoutMs must be less than valkeySettings.commandTimeoutSeconds * 1000" }}
+{{- end }}
+{{- if and .Values.proxy.podDisruptionBudget.enabled (gt (int .Values.proxy.replicas) 1) (not (kindIs "string" .Values.proxy.podDisruptionBudget.minAvailable)) (ge (int .Values.proxy.podDisruptionBudget.minAvailable) (int .Values.proxy.replicas)) }}
+{{- fail "proxy.podDisruptionBudget.minAvailable must be less than proxy.replicas (or node drains deadlock)" }}
+{{- end }}
+{{- if and .Values.github.app.id (ge (int .Values.worker.config.cliTimeoutMinutes) 55) }}
+{{- fail "worker.config.cliTimeoutMinutes must be below 55 when github.app.id is set (installation tokens last 60 minutes with a 5-minute margin)" }}
+{{- end }}
 {{- if and (not .Values.valkey.enabled) .Values.externalValkey.sentinelUsername (not .Values.externalValkey.sentinelPasswordSecret.name) }}
 {{- fail "externalValkey.sentinelUsername needs externalValkey.sentinelPasswordSecret" }}
 {{- end }}
