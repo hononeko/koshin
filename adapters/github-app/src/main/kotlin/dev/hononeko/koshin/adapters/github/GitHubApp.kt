@@ -12,9 +12,11 @@ import io.ktor.client.HttpClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.SerializationException
 import org.slf4j.LoggerFactory
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.io.path.readText
 import kotlin.time.Clock
 import kotlin.time.Duration
@@ -53,9 +55,10 @@ class GitHubApp internal constructor(
     suspend fun botLogin(): String = "${api.app().slug}[bot]"
 
     fun credentialsProvider(cliTimeout: Duration) =
-        GitHubAppCredentialsProvider(api, tokens, config, allowList, cliTimeout)
+        GitHubAppCredentialsProvider(api, tokens, config, allowList, cliTimeout, clock)
 
-    fun discovery() = GitHubAppRepositoryDiscovery(api, tokens, allowList, ::applyDisallowedAction)
+    fun discovery() =
+        GitHubAppRepositoryDiscovery(api, tokens, allowList, config.disallowedAction, ::applyDisallowedAction)
 
     /** Applies `GITHUB_APP_DISALLOWED_ACTION` to an installation by an account that isn't allowed. */
     suspend fun applyDisallowedAction(installationId: Long, account: AccountInfo?) {
@@ -64,7 +67,7 @@ class GitHubApp internal constructor(
             DisallowedAction.SUSPEND -> api.suspendInstallation(installationId)
             DisallowedAction.UNINSTALL -> api.deleteInstallation(installationId)
         }
-        tokens.evict(installationId)
+        forgetInstallation(installationId)
         logger.info(
             "Applied {} to installation {} of {}, which isn't allowed",
             config.disallowedAction.name.lowercase(),
@@ -106,11 +109,16 @@ class GitHubApp internal constructor(
     }
 
     /** The installation on [owner], whose [repositories] these are; `null` if there's none or a lookup failed. */
-    private suspend fun installationOf(owner: String, repositories: List<String>): InstallationInfo? =
-        ownerInstallations[owner]?.takeIf { it.expiresAt > clock.now() }?.installation
-            ?: lookUp(repositories)?.also { installation ->
-                ownerInstallations[owner] = CachedInstallation(installation, clock.now() + INSTALLATION_CACHE_TTL)
+    private suspend fun installationOf(owner: String, repositories: List<String>): InstallationInfo? {
+        val now = clock.now()
+        ownerInstallations[owner]?.takeIf { it.expiresAt > now }?.let { return it.installation }
+        return lookUp(repositories)?.also { installation ->
+            if (ownerInstallations.size >= MAX_OWNER_CACHE_ENTRIES) {
+                ownerInstallations.entries.removeIf { it.value.expiresAt <= now }
             }
+            ownerInstallations[owner] = CachedInstallation(installation, now + INSTALLATION_CACHE_TTL)
+        }
+    }
 
     /**
      * The installation of the first of [repositories] the App can reach. With "selected repositories" it may not reach
@@ -129,6 +137,9 @@ class GitHubApp internal constructor(
             } catch (e: IOException) {
                 logger.warn("Could not look up the installation of {}; queueing without it: {}", repository, e.message)
                 failed = true
+            } catch (e: SerializationException) {
+                logger.warn("Could not parse the installation of {}; queueing without it: {}", repository, e.message)
+                failed = true
             }
         }
         return found
@@ -143,6 +154,7 @@ class GitHubApp internal constructor(
 
     private companion object {
         val INSTALLATION_CACHE_TTL: Duration = 60.minutes
+        const val MAX_OWNER_CACHE_ENTRIES = 10_000
     }
 }
 
@@ -163,7 +175,13 @@ class AccountAllowList(entries: List<String>, private val lookup: suspend (Strin
 
     init {
         entries.map { it.trim() }.filter { it.isNotEmpty() }.forEach { entry ->
-            entry.toLongOrNull()?.let { ids += it } ?: logins.add(entry.lowercase())
+            val numeric = entry.toLongOrNull()
+            if (numeric != null) {
+                require(numeric > 0) { "Allowed GitHub account ID must be positive: $numeric" }
+                ids += numeric
+            } else {
+                logins.add(entry.lowercase())
+            }
         }
     }
 
@@ -198,18 +216,30 @@ class AccountAllowList(entries: List<String>, private val lookup: suspend (Strin
 /** Installation tokens cached in memory per installation (never in Valkey), minted again once too short-lived. */
 class InstallationTokens internal constructor(private val api: GitHubAppApi, private val clock: Clock) {
     private val tokens = ConcurrentHashMap<Long, InstallationToken>()
-    private val mint = Mutex()
+    private val locks = ConcurrentHashMap<Long, Mutex>()
+    private val generations = ConcurrentHashMap<Long, AtomicLong>()
 
     /** A token for [installationId] valid for at least [minRemaining], from the cache if it still is. */
     suspend fun token(installationId: Long, minRemaining: Duration): InstallationToken =
-        cached(installationId, minRemaining) ?: mint.withLock {
-            cached(installationId, minRemaining)
-                ?: api.createInstallationToken(installationId).also { tokens[installationId] = it }
+        cached(installationId, minRemaining) ?: locks.computeIfAbsent(installationId) { Mutex() }.withLock {
+            cached(installationId, minRemaining) ?: run {
+                val generation = generationOf(installationId).get()
+                val minted = api.createInstallationToken(installationId)
+                // Don't repopulate the cache if evict() ran while the mint HTTP call was in flight.
+                if (generationOf(installationId).get() == generation) {
+                    tokens[installationId] = minted
+                }
+                minted
+            }
         }
 
     fun evict(installationId: Long) {
+        generationOf(installationId).incrementAndGet()
         tokens.remove(installationId)
     }
+
+    private fun generationOf(installationId: Long): AtomicLong =
+        generations.computeIfAbsent(installationId) { AtomicLong(0) }
 
     private fun cached(installationId: Long, minRemaining: Duration): InstallationToken? =
         tokens[installationId]?.takeIf { it.expiresAt - clock.now() >= minRemaining }
@@ -227,11 +257,14 @@ class GitHubAppCredentialsProvider internal constructor(
     private val config: GitHubAppConfig,
     private val policy: AccountAllowList,
     cliTimeout: Duration,
+    private val clock: Clock = Clock.System,
 ) : PlatformCredentialsPort {
+
+    private class CachedRepoInstallation(val installation: InstallationInfo, val expiresAt: Instant)
 
     private val logger = LoggerFactory.getLogger(GitHubAppCredentialsProvider::class.java)
     private val minRemaining = cliTimeout + RUN_MARGIN
-    private val installations = ConcurrentHashMap<String, InstallationInfo>()
+    private val installations = ConcurrentHashMap<String, CachedRepoInstallation>()
     private val identityLock = Mutex()
 
     @Volatile
@@ -264,27 +297,28 @@ class GitHubAppCredentialsProvider internal constructor(
 
     /** The repository's installation, and a token for it. */
     private suspend fun tokenFor(repository: String): Pair<Long, InstallationToken> {
-        installations[repository]?.let { cached ->
+        val now = clock.now()
+        installations[repository]?.takeIf { it.expiresAt > now }?.let { entry ->
             try {
-                val installationId = allowed(repository, cached)
+                val installationId = allowed(repository, entry.installation)
                 return installationId to tokens.token(installationId, minRemaining)
             } catch (e: GitHubApiException) {
                 if (e.status !in STALE_INSTALLATION) throw e
-                // Uninstalled, or the repo moved: look it up again.
+                // Uninstalled, suspended, or the repo moved: look it up again.
                 logger.info(
-                    "Installation {} of {} is gone (HTTP {}); looking it up again",
-                    cached.id,
+                    "Installation {} of {} is gone or suspended (HTTP {}); looking it up again",
+                    entry.installation.id,
                     repository,
                     e.status,
                 )
-                installations.remove(repository, cached)
-                tokens.evict(cached.id)
+                installations.remove(repository, entry)
+                tokens.evict(entry.installation.id)
             }
         }
         val installation = api.repositoryInstallation(repository)
             ?: throw GitHubApiException(NOT_FOUND, "The GitHub App isn't installed on $repository")
-        installations[repository] = installation
         val installationId = allowed(repository, installation)
+        installations[repository] = CachedRepoInstallation(installation, now + INSTALLATION_CACHE_TTL)
         return installationId to tokens.token(installationId, minRemaining)
     }
 
@@ -311,8 +345,10 @@ class GitHubAppCredentialsProvider internal constructor(
     companion object {
         val TOKEN_LIFETIME: Duration = 60.minutes
         val RUN_MARGIN: Duration = 5.minutes
+        val INSTALLATION_CACHE_TTL: Duration = 60.minutes
+        private const val FORBIDDEN = 403
         private const val NOT_FOUND = 404
-        private val STALE_INSTALLATION = setOf(401, NOT_FOUND)
+        private val STALE_INSTALLATION = setOf(401, FORBIDDEN, NOT_FOUND)
     }
 }
 
@@ -324,13 +360,14 @@ class GitHubAppRepositoryDiscovery internal constructor(
     private val api: GitHubAppApi,
     private val tokens: InstallationTokens,
     private val policy: AccountAllowList,
+    private val disallowedAction: DisallowedAction = DisallowedAction.IGNORE,
     private val onDisallowed: suspend (Long, AccountInfo?) -> Unit,
 ) : RepositoryDiscoveryPort {
 
     private val logger = LoggerFactory.getLogger(GitHubAppRepositoryDiscovery::class.java)
 
     override suspend fun discover(): List<RepoTarget> = api.installations()
-        .filter { it.suspendedAt == null && isAllowed(it) }
+        .filter { shouldDiscover(it) }
         .flatMap { installation ->
             try {
                 val token = tokens.token(installation.id, DISCOVERY_MIN_REMAINING)
@@ -339,27 +376,46 @@ class GitHubAppRepositoryDiscovery internal constructor(
                     .map { RepoTarget(RepoRef(Platform.GITHUB, it.fullName), installation.id) }
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: GitHubApiException) {
-                // One installation failing (e.g. uninstalled meanwhile) mustn't stop the sweep of the others.
+            } catch (e: IOException) {
+                // One installation failing (e.g. uninstalled meanwhile or transient I/O) mustn't stop the others.
                 logger.warn("Skipping installation {} in discovery: {}", installation.id, e.message)
+                tokens.evict(installation.id)
+                emptyList()
+            } catch (e: SerializationException) {
+                logger.warn("Skipping installation {} in discovery (invalid response): {}", installation.id, e.message)
                 tokens.evict(installation.id)
                 emptyList()
             }
         }
 
-    /** An installation by an account that isn't allowed is skipped, and gets `GITHUB_APP_DISALLOWED_ACTION`. */
-    private suspend fun isAllowed(installation: InstallationInfo): Boolean {
+    /**
+     * An installation by an account that isn't allowed is skipped, and gets `GITHUB_APP_DISALLOWED_ACTION`
+     * (including already-suspended installations when the configured action is `UNINSTALL`).
+     */
+    private suspend fun shouldDiscover(installation: InstallationInfo): Boolean {
         val account = installation.account
-        if (policy.allows(account)) return true
-        logger.info("Skipping installation {} of {} in discovery: the account isn't allowed", installation.id, account)
-        try {
-            onDisallowed(installation.id, account)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: IOException) {
-            logger.warn("Could not apply the disallowed action to installation {}: {}", installation.id, e.message)
+        if (!policy.allows(account)) {
+            if (installation.suspendedAt == null || disallowedAction == DisallowedAction.UNINSTALL) {
+                logger.info(
+                    "Skipping installation {} of {} in discovery: the account isn't allowed",
+                    installation.id,
+                    account,
+                )
+                try {
+                    onDisallowed(installation.id, account)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: IOException) {
+                    logger.warn(
+                        "Could not apply the disallowed action to installation {}: {}",
+                        installation.id,
+                        e.message,
+                    )
+                }
+            }
+            return false
         }
-        return false
+        return installation.suspendedAt == null
     }
 
     companion object {

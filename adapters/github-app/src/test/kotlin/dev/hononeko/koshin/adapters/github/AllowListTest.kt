@@ -284,4 +284,10 @@ class AllowListTest {
         assertEquals(listOf(1L), app.resolve(target).map { it.installationId })
         assertEquals(2, requests.size)
     }
+
+    @Test
+    fun `non-positive numeric account IDs are rejected`() {
+        assertThrows<IllegalArgumentException> { allowList("0") }
+        assertThrows<IllegalArgumentException> { allowList("-5") }
+    }
 }
