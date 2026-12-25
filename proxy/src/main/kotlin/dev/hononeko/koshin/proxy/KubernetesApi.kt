@@ -3,7 +3,6 @@ package dev.hononeko.koshin.proxy
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.java.Java
 import io.ktor.client.plugins.HttpTimeout
-import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.get
 import io.ktor.client.request.parameter
@@ -14,6 +13,9 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.contentType
 import io.ktor.http.isSuccess
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import java.io.IOException
@@ -33,21 +35,31 @@ class KubernetesApiException(val status: Int, message: String) : IOException(mes
  * Just enough of the Kubernetes API for the worker dispatcher: JSON in and out, authenticated with the ServiceAccount
  * token, read afresh for every request since the kubelet rotates it.
  */
-class KubernetesApi(private val client: HttpClient, private val baseUrl: String, private val token: () -> String) :
-    AutoCloseable {
+class KubernetesApi(
+    private val client: HttpClient,
+    private val baseUrl: String,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val token: () -> String,
+) : AutoCloseable {
 
-    suspend fun get(path: String, query: Map<String, String> = emptyMap()): JsonObject = client.get("$baseUrl$path") {
-        authenticate()
-        query.forEach { (name, value) -> parameter(name, value) }
-    }.json()
+    suspend fun get(path: String, query: Map<String, String> = emptyMap()): JsonObject {
+        val bearer = readToken()
+        return client.get("$baseUrl$path") {
+            bearerAuth(bearer)
+            query.forEach { (name, value) -> parameter(name, value) }
+        }.json()
+    }
 
-    suspend fun post(path: String, body: JsonObject): JsonObject = client.post("$baseUrl$path") {
-        authenticate()
-        contentType(ContentType.Application.Json)
-        setBody(body.toString())
-    }.json()
+    suspend fun post(path: String, body: JsonObject): JsonObject {
+        val bearer = readToken()
+        return client.post("$baseUrl$path") {
+            bearerAuth(bearer)
+            contentType(ContentType.Application.Json)
+            setBody(body.toString())
+        }.json()
+    }
 
-    private fun HttpRequestBuilder.authenticate() = bearerAuth(token())
+    private suspend fun readToken(): String = withContext(ioDispatcher) { token() }
 
     private suspend fun HttpResponse.json(): JsonObject {
         val text = bodyAsText()
@@ -79,7 +91,11 @@ class KubernetesApi(private val client: HttpClient, private val baseUrl: String,
             // The JDK's TLS verifies the API server's certificate against the IP in KUBERNETES_SERVICE_HOST
             val client = HttpClient(Java) {
                 engine { config { sslContext(tls) } }
-                install(HttpTimeout) { requestTimeoutMillis = REQUEST_TIMEOUT_MILLIS }
+                install(HttpTimeout) {
+                    connectTimeoutMillis = CONNECT_TIMEOUT_MILLIS
+                    socketTimeoutMillis = REQUEST_TIMEOUT_MILLIS
+                    requestTimeoutMillis = REQUEST_TIMEOUT_MILLIS
+                }
             }
             val tokenFile = serviceAccountDir.resolve("token")
             return KubernetesApi(client, "https://${bracketed(host)}:$port") { tokenFile.readText().trim() }
@@ -89,7 +105,9 @@ class KubernetesApi(private val client: HttpClient, private val baseUrl: String,
         fun inClusterNamespace(serviceAccountDir: Path = Path(SERVICE_ACCOUNT_DIR)): String =
             serviceAccountDir.resolve("namespace").readText().trim()
 
-        private fun bracketed(host: String) = if (':' in host) "[$host]" else host
+        private fun bracketed(host: String) = if (':' in host && !host.startsWith("[")) "[$host]" else host
+
+        private const val CONNECT_TIMEOUT_MILLIS = 5_000L
 
         internal fun trustManagerFor(caFile: Path): X509TrustManager {
             val factory = CertificateFactory.getInstance("X.509")

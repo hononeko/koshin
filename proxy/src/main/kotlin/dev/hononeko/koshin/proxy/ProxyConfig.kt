@@ -46,7 +46,21 @@ data class ProxyConfig(
 
     fun isPlatformEnabled(platform: Platform): Boolean = platform in platforms
 
+    override fun toString(): String = "ProxyConfig(port=$port, http2Enabled=$http2Enabled, platforms=$platforms, " +
+        "natsUrl=${redactUrl(natsUrl)}, githubWebhookSecret=${redacted(githubWebhookSecret)}, " +
+        "gitlabWebhookSecret=${redacted(gitlabWebhookSecret)}, " +
+        "internalTriggerToken=${redacted(internalTriggerToken)}, sweepRepositoriesFile=$sweepRepositoriesFile, " +
+        "botLogins=$botLogins, publishRetryBaseDelay=$publishRetryBaseDelay, " +
+        "publishRetryBudget=$publishRetryBudget, maxRequestBodyBytes=$maxRequestBodyBytes, " +
+        "requestReadTimeoutSeconds=$requestReadTimeoutSeconds, ingest=$ingest, dispatcher=$dispatcher, " +
+        "publicKeyPath=$publicKeyPath)"
+
+    private fun redacted(secret: String?): String = if (secret == null) "null" else "***"
+
+    private fun redactUrl(url: String): String = url.replace(URL_CREDENTIALS, "://***@")
+
     companion object {
+        private val URL_CREDENTIALS = Regex("://[^/@]+@")
         const val DEFAULT_PORT = 8080
         const val MAX_PORT = 65535
         const val DEFAULT_HTTP2_ENABLED = true
@@ -60,11 +74,11 @@ data class ProxyConfig(
 
         fun fromEnv(env: Map<String, String> = System.getenv()): ProxyConfig {
             val port = env["PORT"]?.let { raw ->
-                requireNotNull(raw.toIntOrNull()) { "Invalid integer for PORT: '$raw'" }
+                requireNotNull(raw.trim().toIntOrNull()) { "Invalid integer for PORT: '$raw'" }
             } ?: DEFAULT_PORT
 
             val http2Enabled = env["HTTP2_ENABLED"]?.let { raw ->
-                requireNotNull(raw.lowercase().toBooleanStrictOrNull()) {
+                requireNotNull(raw.trim().lowercase().toBooleanStrictOrNull()) {
                     "Invalid boolean for HTTP2_ENABLED: '$raw'"
                 }
             } ?: DEFAULT_HTTP2_ENABLED
@@ -92,7 +106,7 @@ data class ProxyConfig(
 
         private fun dispatcherFromEnv(env: Map<String, String>): DispatcherConfig {
             val defaults = DispatcherConfig()
-            val runsGlobal = env.long("MAX_CONCURRENT_RUNS_GLOBAL")?.toInt() ?: defaults.maxRunsGlobal
+            val runsGlobal = env.int("MAX_CONCURRENT_RUNS_GLOBAL") ?: defaults.maxRunsGlobal
             return DispatcherConfig(
                 enabled = env["WORKER_DISPATCHER_ENABLED"]?.takeIf { it.isNotBlank() }?.let { raw ->
                     requireNotNull(raw.trim().lowercase().toBooleanStrictOrNull()) {
@@ -103,13 +117,13 @@ data class ProxyConfig(
                     ?: defaults.podTemplateName,
                 namespace = env["POD_NAMESPACE"]?.takeIf { it.isNotBlank() },
                 // More workers than run slots would only wait for one
-                maxWorkers = env.long("WORKER_MAX_REPLICAS")?.toInt() ?: runsGlobal,
+                maxWorkers = env.int("WORKER_MAX_REPLICAS") ?: runsGlobal,
                 // The per-platform cap of earlier versions is the per-credential one now
                 maxRunsPerCredential = (
-                    env.long("MAX_CONCURRENT_RUNS_PER_CREDENTIAL") ?: env.long("MAX_CONCURRENT_RUNS_PER_PLATFORM")
-                    )?.toInt() ?: defaults.maxRunsPerCredential,
+                    env.int("MAX_CONCURRENT_RUNS_PER_CREDENTIAL") ?: env.int("MAX_CONCURRENT_RUNS_PER_PLATFORM")
+                    ) ?: defaults.maxRunsPerCredential,
                 maxRunsGlobal = runsGlobal,
-                minWarmWorkers = env.long("MIN_WARM_WORKERS")?.toInt() ?: defaults.minWarmWorkers,
+                minWarmWorkers = env.int("MIN_WARM_WORKERS") ?: defaults.minWarmWorkers,
                 interval = env.long("WORKER_DISPATCH_INTERVAL_SECONDS")?.seconds ?: defaults.interval,
                 jobActiveDeadline = env.long("WORKER_JOB_ACTIVE_DEADLINE_SECONDS")?.seconds
                     ?: defaults.jobActiveDeadline,
@@ -124,6 +138,10 @@ data class ProxyConfig(
                 dirtyTtl = env.long("DIRTY_TTL_SECONDS")?.seconds ?: defaults.dirtyTtl,
                 coalesceTimeout = env.long("COALESCE_TIMEOUT_MS")?.milliseconds ?: defaults.coalesceTimeout,
             )
+        }
+
+        private fun Map<String, String>.int(key: String): Int? = this[key]?.takeIf { it.isNotBlank() }?.let { raw ->
+            requireNotNull(raw.trim().toIntOrNull()) { "Invalid integer for $key: '$raw'" }
         }
 
         private fun Map<String, String>.long(key: String): Long? = this[key]?.takeIf { it.isNotBlank() }?.let { raw ->

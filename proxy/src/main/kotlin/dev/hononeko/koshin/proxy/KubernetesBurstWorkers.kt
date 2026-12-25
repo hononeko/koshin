@@ -1,6 +1,7 @@
 package dev.hononeko.koshin.proxy
 
 import dev.hononeko.koshin.core.ports.BurstWorkerPort
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.addJsonObject
@@ -26,12 +27,23 @@ class KubernetesBurstWorkers(
     private val podTemplateName: String,
     private val activeDeadline: Duration,
     private val ttlAfterFinished: Duration,
-) : BurstWorkerPort {
+) : BurstWorkerPort,
+    AutoCloseable {
     init {
-        require(namespace.isNotBlank()) { "namespace cannot be blank" }
-        require(podTemplateName.isNotBlank()) { "podTemplateName cannot be blank" }
-        require(activeDeadline.inWholeSeconds >= 1) { "activeDeadline must be at least 1s: $activeDeadline" }
-        require(!ttlAfterFinished.isNegative()) { "ttlAfterFinished cannot be negative: $ttlAfterFinished" }
+        require(namespace.isNotBlank() && isValidPathSegment(namespace)) { "Invalid namespace: '$namespace'" }
+        require(podTemplateName.isNotBlank() && isValidPathSegment(podTemplateName)) {
+            "Invalid podTemplateName: '$podTemplateName'"
+        }
+        require(activeDeadline.isFinite() && activeDeadline.inWholeSeconds >= 1) {
+            "activeDeadline must be finite and at least 1s: $activeDeadline"
+        }
+        require(
+            ttlAfterFinished.isFinite() &&
+                !ttlAfterFinished.isNegative() &&
+                ttlAfterFinished.inWholeSeconds <= Int.MAX_VALUE,
+        ) {
+            "ttlAfterFinished must be finite, non-negative, and fit in int32 seconds: $ttlAfterFinished"
+        }
     }
 
     private val jobsPath = "/apis/batch/v1/namespaces/$namespace/jobs"
@@ -41,8 +53,10 @@ class KubernetesBurstWorkers(
     private var lastTemplate: JsonObject? = null
 
     override suspend fun active(): Int {
-        val template = podTemplate()
-        val jobs = api.get(jobsPath, mapOf("labelSelector" to "$TEMPLATE_UID_LABEL=${template.uid}"))
+        podTemplate()
+        // Query by worker-mode + template name (not solely UID) so recreating PodTemplate never hides in-flight Jobs.
+        val selector = "$WORKER_MODE_LABEL=$BURST,$TEMPLATE_NAME_LABEL=$podTemplateName"
+        val jobs = api.get(jobsPath, mapOf("labelSelector" to selector))
         return jobs["items"]?.jsonArray.orEmpty().count { isActive(it.jsonObject) }
     }
 
@@ -51,6 +65,8 @@ class KubernetesBurstWorkers(
         val template = lastTemplate ?: podTemplate()
         repeat(count) { api.post(jobsPath, jobFor(template)) }
     }
+
+    override fun close() = api.close()
 
     private suspend fun podTemplate(): JsonObject =
         api.get("/api/v1/namespaces/$namespace/podtemplates/$podTemplateName").also { lastTemplate = it }
@@ -63,6 +79,7 @@ class KubernetesBurstWorkers(
         val labels = JsonObject(
             podMetadata["labels"]?.jsonObject.orEmpty() + mapOf(
                 WORKER_MODE_LABEL to JsonPrimitive(BURST),
+                TEMPLATE_NAME_LABEL to JsonPrimitive(podTemplateName),
                 TEMPLATE_UID_LABEL to JsonPrimitive(uid),
             ),
         )
@@ -84,7 +101,7 @@ class KubernetesBurstWorkers(
             }
             putJsonObject("spec") {
                 put("backoffLimit", 0)
-                put("ttlSecondsAfterFinished", ttlAfterFinished.inWholeSeconds)
+                put("ttlSecondsAfterFinished", ttlAfterFinished.inWholeSeconds.toInt())
                 put("activeDeadlineSeconds", activeDeadline.inWholeSeconds)
                 putJsonObject("template") {
                     put("metadata", JsonObject(podMetadata + ("labels" to labels)))
@@ -102,16 +119,36 @@ class KubernetesBurstWorkers(
 
     companion object {
         const val WORKER_MODE_LABEL = "koshin.hononeko.dev/worker-mode"
+        const val TEMPLATE_NAME_LABEL = "koshin.hononeko.dev/pod-template-name"
         const val TEMPLATE_UID_LABEL = "koshin.hononeko.dev/pod-template-uid"
         const val BURST = "burst"
+        private val TERMINAL_CONDITIONS = setOf("Complete", "Failed")
 
         /** Job names stay within 63 characters, with 5 random ones added. */
         private const val MAX_GENERATE_NAME_PREFIX = 57
 
-        /** Neither succeeded nor failed yet. */
+        private fun isValidPathSegment(segment: String): Boolean =
+            segment.none { it == '/' || it == '?' || it == '#' || it.isWhitespace() }
+
+        /** Neither deleting, terminal by condition (e.g. DeadlineExceeded), succeeded, nor failed. */
         internal fun isActive(job: JsonObject): Boolean {
-            val status = job["status"]?.jsonObject ?: return true
-            return status.count("succeeded") == 0L && status.count("failed") == 0L
+            val deletionTs = job["metadata"]?.jsonObject?.get("deletionTimestamp")
+            val deleting = deletionTs != null && deletionTs !is JsonNull
+            val status = job["status"]?.jsonObject
+            return when {
+                deleting -> false
+
+                status == null -> true
+
+                else -> {
+                    val terminalCondition = status["conditions"]?.jsonArray.orEmpty().any { entry ->
+                        val cond = entry as? JsonObject
+                        cond?.get("type")?.jsonPrimitive?.contentOrNull in TERMINAL_CONDITIONS &&
+                            cond?.get("status")?.jsonPrimitive?.contentOrNull.equals("True", ignoreCase = true)
+                    }
+                    !terminalCondition && status.count("succeeded") == 0L && status.count("failed") == 0L
+                }
+            }
         }
 
         private fun JsonObject.count(field: String): Long = (this[field] as? JsonPrimitive)?.longOrNull ?: 0L

@@ -213,4 +213,20 @@ class ProxyConfigTest {
         assertEquals("/etc/koshin/public.key", config.publicKeyPath)
         assertTrue(config.botLogins.contains("bot1"))
     }
+
+    @Test
+    fun `toString redacts webhook secrets, trigger token, and NATS credentials`() {
+        val config = ProxyConfig(
+            natsUrl = "nats://user:supersecret@nats.internal:4222",
+            githubWebhookSecret = "gh-super-secret",
+            gitlabWebhookSecret = "gl-super-secret",
+            internalTriggerToken = "trigger-super-secret",
+        )
+        val rendered = config.toString()
+        assertFalse(rendered.contains("supersecret"))
+        assertFalse(rendered.contains("gh-super-secret"))
+        assertFalse(rendered.contains("gl-super-secret"))
+        assertFalse(rendered.contains("trigger-super-secret"))
+        assertTrue(rendered.contains("***"))
+    }
 }

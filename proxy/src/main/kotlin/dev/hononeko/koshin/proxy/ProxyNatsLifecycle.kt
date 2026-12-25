@@ -77,24 +77,42 @@ class ProxyNatsLifecycle(
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val connectionRef = AtomicReference<Connection?>(null)
     private val publisherRef = AtomicReference<JobQueuePublisher?>(null)
+    private val queueDepthRef = AtomicReference<QueueDepthPort?>(null)
     private val bootstrapped = AtomicBoolean(false)
+    private val closed = AtomicBoolean(false)
     private val housekeeping = AtomicReference<AutoCloseable?>(null)
     private var initJob: Job? = null
-    private val reconnectBootstrapper = NatsReconnectBootstrapper(scope) { conn -> bootstrap(conn, natsConfig) }
+    private val reconnectBootstrapper = NatsReconnectBootstrapper(scope, ioDispatcher = ioDispatcher) { conn ->
+        bootstrap(conn, natsConfig)
+        (publisherRef.get() as? NatsJobQueuePublisher)?.clearCache()
+    }
 
     fun startAsync() {
+        if (closed.get()) return
         initJob = scope.launch {
-            while (isActive && !bootstrapped.get()) {
+            while (isActive && !bootstrapped.get() && !closed.get()) {
                 try {
                     val conn = connectionRef.get() ?: withContext(ioDispatcher) {
-                        connectionFactory(natsUrl, reconnectBootstrapper)
-                    }.also { connectionRef.set(it) }
+                        val created = connectionFactory(natsUrl, reconnectBootstrapper)
+                        if (closed.get() || !connectionRef.compareAndSet(null, created)) {
+                            val _ = runCatching { created.close() }
+                            connectionRef.get()
+                        } else {
+                            created
+                        }
+                    } ?: return@launch
 
                     withContext(ioDispatcher) {
                         bootstrap(conn, natsConfig)
                     }
                     publisherRef.set(publisherFactory(conn, natsConfig))
-                    housekeeping.compareAndSet(null, startHousekeeping(conn, scope))
+                    queueDepthRef.set(NatsQueueDepth(conn.jetStreamManagement(), natsConfig, ioDispatcher))
+                    if (housekeeping.get() == null) {
+                        val started = startHousekeeping(conn, scope)
+                        if (!housekeeping.compareAndSet(null, started)) {
+                            val _ = runCatching { started.close() }
+                        }
+                    }
                     bootstrapped.set(true)
                     logger.info(
                         "Connected to NATS and ensured JetStream streams ({}, {}) and consumers",
@@ -114,15 +132,15 @@ class ProxyNatsLifecycle(
     /** The scope consumers' depths, for the worker dispatcher; fails until NATS is connected. */
     val queueDepth: QueueDepthPort = object : QueueDepthPort {
         override suspend fun depths(platforms: Collection<Platform>): Map<CredentialScope, QueueDepth> {
-            val conn = connectionRef.get()?.takeIf { bootstrapped.get() }
+            val delegate = queueDepthRef.get()?.takeIf { bootstrapped.get() }
                 ?: throw IOException("NATS is not connected yet")
-            return NatsQueueDepth(conn.jetStreamManagement(), natsConfig, ioDispatcher).depths(platforms)
+            return delegate.depths(platforms)
         }
     }
 
     fun isReady(): Boolean {
         val conn = connectionRef.get() ?: return false
-        return bootstrapped.get() && conn.isConnected()
+        return bootstrapped.get() && reconnectBootstrapper.isBootstrapped && conn.isConnected()
     }
 
     override suspend fun publish(event: RenovateJobEvent) {
@@ -136,11 +154,13 @@ class ProxyNatsLifecycle(
     }
 
     override fun close() {
+        closed.set(true)
         runBlocking {
             initJob?.cancelAndJoin()
         }
         bootstrapped.set(false)
         publisherRef.set(null)
+        queueDepthRef.set(null)
         val _ = housekeeping.getAndSet(null)?.let { runCatching { it.close() } }
         scope.cancel()
         val _ = connectionRef.getAndSet(null)?.let { conn ->

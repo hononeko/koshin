@@ -449,9 +449,17 @@ class ProxyApplicationTest {
         }
 
         val oversizedPayload = "x".repeat(128)
+        val validFormatSig = signGitHub(oversizedPayload)
 
-        // Unauthenticated GitHub webhook with Content-Length > 64 -> 413 Payload Too Large
+        // Missing or malformed signature header is rejected before buffering the body -> 403 Forbidden
+        val ghUnsignedRes = client.post("/webhooks/github") {
+            setBody(oversizedPayload)
+        }
+        assertEquals(HttpStatusCode.Forbidden, ghUnsignedRes.status)
+
+        // GitHub webhook with valid signature header format and Content-Length > 64 -> 413 Payload Too Large
         val ghOversizedRes = client.post("/webhooks/github") {
+            header("X-Hub-Signature-256", validFormatSig)
             setBody(oversizedPayload)
         }
         assertEquals(HttpStatusCode.PayloadTooLarge, ghOversizedRes.status)
@@ -465,6 +473,7 @@ class ProxyApplicationTest {
             }
         }
         val ghChunkedRes = client.post("/webhooks/github") {
+            header("X-Hub-Signature-256", validFormatSig)
             setBody(chunkedBody)
         }
         assertEquals(HttpStatusCode.PayloadTooLarge, ghChunkedRes.status)
@@ -627,5 +636,26 @@ class ProxyApplicationTest {
             setBody("""{"repositories":[{"platform":"github","repository":"hononeko/koshin"}]}""")
         }
         assertEquals(HttpStatusCode.ServiceUnavailable, failTriggerRes.status)
+    }
+
+    @Test
+    fun `GET metrics renders Prometheus exposition for webhooks and dispatcher`() = testApplication {
+        val metrics = ProxyMetrics().apply {
+            recordWebhook("GITHUB", "accepted")
+            recordDispatch(isLeader = false)
+            recordDispatch(isLeader = true, desired = 3, warm = 1, started = 2)
+        }
+        application {
+            proxyModule(config = testConfig(), publisher = RecordingPublisher(), metrics = metrics)
+        }
+
+        val response = client.get("/metrics")
+        assertEquals(HttpStatusCode.OK, response.status)
+        val body = response.bodyAsText()
+        assertTrue(body.contains("""koshin_proxy_webhooks_total{platform="github",outcome="accepted"} 1"""))
+        assertTrue(body.contains("koshin_proxy_dispatcher_leader 1"))
+        assertTrue(body.contains("koshin_proxy_dispatcher_desired_workers 3"))
+        assertTrue(body.contains("koshin_proxy_dispatcher_warm_workers 1"))
+        assertTrue(body.contains("koshin_proxy_dispatcher_burst_started_total 2"))
     }
 }

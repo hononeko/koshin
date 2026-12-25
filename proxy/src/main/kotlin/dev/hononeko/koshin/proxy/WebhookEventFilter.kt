@@ -2,6 +2,7 @@ package dev.hononeko.koshin.proxy
 
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
@@ -102,32 +103,54 @@ class WebhookEventFilter(
             ?: return WebhookDecision.Malformed("invalid JSON payload")
         val action = root.stringField("action")?.lowercase()
         val installationId = root.installationId()
-        val added = when {
-            eventType == "installation" && action == "created" -> root["repositories"]
-            eventType == "installation_repositories" && action == "added" -> root["repositories_added"]
-            else -> null
+        return if (eventType == "installation") {
+            evaluateInstallationAction(root, action, installationId)
+        } else {
+            evaluateInstallationRepositoriesAction(root, action, installationId)
         }
-        val repositories = (added as? JsonArray).orEmpty().mapNotNull { item ->
-            (item as? JsonObject)?.stringField("full_name")?.takeIf { it.isNotBlank() }
-        }
-        return when {
-            eventType == "installation" && action in GONE_ACTIONS && installationId != null ->
+    }
+
+    private fun evaluateInstallationAction(root: JsonObject, action: String?, installationId: Long?): WebhookDecision =
+        when {
+            action in GONE_ACTIONS && installationId != null ->
                 WebhookDecision.InstallationGone(installationId, "installation $action")
 
-            added == null -> WebhookDecision.Ignore("$eventType action '$action' ignored")
+            // A new installation always goes on, even with 0/omitted repos, so disallowed accounts still get acted on.
+            action == "created" -> WebhookDecision.EnqueueInstalled(
+                extractRepositoryFullNames(root["repositories"]),
+                (root["installation"] as? JsonObject)?.account("account"),
+                installationId,
+                newInstallation = true,
+            )
 
-            // A new installation always goes on, so an account that isn't allowed gets the disallowed action.
-            repositories.isEmpty() && eventType != "installation" ->
-                WebhookDecision.Ignore("$eventType $action without repositories")
+            else -> WebhookDecision.Ignore("installation action '$action' ignored")
+        }
+
+    private fun evaluateInstallationRepositoriesAction(
+        root: JsonObject,
+        action: String?,
+        installationId: Long?,
+    ): WebhookDecision {
+        val added = if (action == "added") root["repositories_added"] else null
+        val repositories = extractRepositoryFullNames(added)
+        return when {
+            added == null -> WebhookDecision.Ignore("installation_repositories action '$action' ignored")
+
+            repositories.isEmpty() -> WebhookDecision.Ignore("installation_repositories $action without repositories")
 
             else -> WebhookDecision.EnqueueInstalled(
                 repositories,
                 (root["installation"] as? JsonObject)?.account("account"),
                 installationId,
-                newInstallation = eventType == "installation",
+                newInstallation = false,
             )
         }
     }
+
+    private fun extractRepositoryFullNames(element: JsonElement?): List<String> =
+        (element as? JsonArray).orEmpty().mapNotNull { item ->
+            (item as? JsonObject)?.stringField("full_name")?.takeIf { it.isNotBlank() }
+        }
 
     fun evaluateGitLab(eventHeader: String?, rawPayload: String): WebhookDecision {
         val root = parseJsonObject(rawPayload)
@@ -340,6 +363,8 @@ class WebhookEventFilter(
     private fun parseJsonObject(rawPayload: String): JsonObject? = try {
         json.parseToJsonElement(rawPayload).jsonObject
     } catch (_: Exception) {
+        null
+    } catch (_: StackOverflowError) {
         null
     }
 

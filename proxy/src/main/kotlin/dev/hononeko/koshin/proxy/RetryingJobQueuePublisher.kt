@@ -6,19 +6,24 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.SerializationException
 import org.slf4j.LoggerFactory
+import kotlin.random.Random
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
+@Suppress("LongParameterList") // Optional test/jitter hooks have defaults
 class RetryingJobQueuePublisher(
     private val delegate: JobQueuePublisher,
     private val baseDelay: Duration = DEFAULT_BASE_DELAY,
     private val maxTotalDelay: Duration = DEFAULT_MAX_TOTAL_DELAY,
     private val timeSource: TimeSource = TimeSource.Monotonic,
     private val delayFn: suspend (Duration) -> Unit = { delay(it) },
+    private val jitterFraction: Double = 0.0,
+    private val random: Random = Random.Default,
 ) : JobQueuePublisher {
     private val logger = LoggerFactory.getLogger(RetryingJobQueuePublisher::class.java)
 
@@ -59,23 +64,8 @@ class RetryingJobQueuePublisher(
             try {
                 runAttemptWithTimeout(elapsed, block)
                 return
-            } catch (e: TimeoutCancellationException) {
-                val sleepDuration = computeRetryDelayOrThrow(
-                    error = e,
-                    operationName = operationName,
-                    attempt = attempt,
-                    startMark = startMark,
-                    accumulatedDelay = accumulatedDelay,
-                    nextDelay = nextDelay,
-                )
-                delayFn(sleepDuration)
-                accumulatedDelay += sleepDuration
-                nextDelay *= BACKOFF_MULTIPLIER
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: IllegalArgumentException) {
-                throw e
             } catch (e: Exception) {
+                if (!isRetryable(e)) throw e
                 val sleepDuration = computeRetryDelayOrThrow(
                     error = e,
                     operationName = operationName,
@@ -89,6 +79,12 @@ class RetryingJobQueuePublisher(
                 nextDelay *= BACKOFF_MULTIPLIER
             }
         }
+    }
+
+    private fun isRetryable(e: Exception): Boolean = when (e) {
+        is TimeoutCancellationException -> true
+        is CancellationException, is IllegalArgumentException, is SerializationException -> false
+        else -> true
     }
 
     private suspend fun runAttemptWithTimeout(elapsed: Duration, block: suspend () -> Unit) {
@@ -112,7 +108,14 @@ class RetryingJobQueuePublisher(
         nextDelay: Duration,
     ): Duration {
         val elapsed = maxOf(startMark.elapsedNow(), accumulatedDelay)
-        if (maxTotalDelay == Duration.ZERO || elapsed >= maxTotalDelay) {
+        val remainingBudget = maxTotalDelay - elapsed
+        val jitteredDelay = if (jitterFraction > 0.0) {
+            nextDelay * (1.0 + random.nextDouble() * jitterFraction)
+        } else {
+            nextDelay
+        }
+        // Only sleep if enough budget remains afterward for a real retry attempt (avoid a doomed 1ms final attempt).
+        if (maxTotalDelay == Duration.ZERO || remainingBudget <= jitteredDelay) {
             logger.error(
                 "Failed {} after {} attempt(s) (elapsed {}); exhausting retries.",
                 operationName,
@@ -123,17 +126,14 @@ class RetryingJobQueuePublisher(
             throw error
         }
 
-        val remainingBudget = maxTotalDelay - elapsed
-        val sleepDuration = minOf(nextDelay, remainingBudget)
-
         logger.warn(
             "Transient failure during {} on attempt {}, retrying in {}...",
             operationName,
             attempt,
-            sleepDuration,
+            jitteredDelay,
             error,
         )
-        return sleepDuration
+        return jitteredDelay
     }
 
     companion object {

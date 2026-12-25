@@ -21,11 +21,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.slf4j.LoggerFactory
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
@@ -59,6 +62,8 @@ class ProxyValkey(
     private val logger = LoggerFactory.getLogger(ProxyValkey::class.java)
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val connection = AtomicReference<Connection?>(null)
+    private val closed = AtomicBoolean(false)
+    private val connectJob = AtomicReference<Job?>(null)
 
     val isConnected: Boolean
         get() = connection.get() != null
@@ -95,19 +100,27 @@ class ProxyValkey(
             port().releaseLock(repo, token, queuedTtl)
     }
 
-    fun startAsync(): Job = scope.launch {
-        while (true) {
-            try {
-                connection.set(connect())
-                logger.info("Connected to Valkey; coalescing webhooks before publishing")
-                return@launch
-            } catch (e: CancellationException) {
-                throw e
-            } catch (@Suppress("TooGenericExceptionCaught") e: Exception) {
-                logger.warn("Valkey not ready yet, retrying in {}; publishing without coalescing", retryDelay, e)
-                delay(retryDelay)
+    fun startAsync(): Job {
+        val job = scope.launch {
+            while (!closed.get()) {
+                try {
+                    val established = connect()
+                    if (closed.get() || !connection.compareAndSet(null, established)) {
+                        val _ = runCatching { established.close() }
+                    } else {
+                        logger.info("Connected to Valkey; coalescing webhooks before publishing")
+                    }
+                    return@launch
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (@Suppress("TooGenericExceptionCaught") e: Exception) {
+                    logger.warn("Valkey not ready yet, retrying in {}; publishing without coalescing", retryDelay, e)
+                    delay(retryDelay)
+                }
             }
         }
+        connectJob.getAndSet(job)?.cancel()
+        return job
     }
 
     /** Clears [repo]'s queued mark in the background, e.g. for a job just moved to the DLQ. */
@@ -126,6 +139,8 @@ class ProxyValkey(
     }
 
     override fun close() {
+        closed.set(true)
+        runBlocking { connectJob.getAndSet(null)?.cancelAndJoin() }
         scope.cancel()
         val _ = connection.getAndSet(null)?.let { runCatching { it.close() } }
     }
