@@ -38,7 +38,9 @@ internal class LuaScript(private val commands: RedisCoroutinesCommands<String, S
         val result = checkNotNull(commands.eval<Long>(source, ScriptOutputType.INTEGER, keys, *args)) {
             "Lua script returned null"
         }
-        commands.scriptLoad(source)?.let { sha.set(it) }
+        // EVAL already ran and cached the script on Valkey; a transient SHA-fetch failure must not fail the caller.
+        runCatching { commands.scriptLoad(source)?.let { sha.set(it) } }
+            .onFailure { logger.debug("Could not cache Lua script SHA after successful EVAL", it) }
         return result
     }
 

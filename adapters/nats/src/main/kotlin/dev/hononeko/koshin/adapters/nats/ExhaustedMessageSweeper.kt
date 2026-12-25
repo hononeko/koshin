@@ -60,11 +60,14 @@ class ExhaustedMessageSweeper(
 
     private fun candidates(): List<Long> {
         val stored = storedJobsBySubject()
-        return if (stored.isEmpty()) {
-            emptyList()
-        } else {
-            jsm.getConsumers(config.jobsStreamName).flatMap { consumer -> candidatesOrNone(consumer, stored) }
+        if (stored.isEmpty()) return emptyList()
+        val found = mutableListOf<Long>()
+        for (consumer in jsm.getConsumers(config.jobsStreamName)) {
+            val remaining = maxPerSweep - found.size
+            if (remaining <= 0) break
+            found += candidatesOrNone(consumer, stored, remaining)
         }
+        return found
     }
 
     /** Empty while there's no stream. */
@@ -78,20 +81,24 @@ class ExhaustedMessageSweeper(
     }
 
     /** One consumer's failure doesn't stop the others. */
-    private fun candidatesOrNone(consumer: ConsumerInfo, stored: Map<String, Long>): List<Long> = try {
+    private fun candidatesOrNone(consumer: ConsumerInfo, stored: Map<String, Long>, limit: Int): List<Long> = try {
         val subject = consumer.consumerConfiguration.filterSubject
         val unsettled = consumer.numPending + consumer.numAckPending
-        if (subject == null || (stored[subject] ?: 0L) <= unsettled) emptyList() else candidates(consumer, subject)
+        if (subject == null || (stored[subject] ?: 0L) <= unsettled) {
+            emptyList()
+        } else {
+            candidates(consumer, subject, limit)
+        }
     } catch (@Suppress("TooGenericExceptionCaught") e: Exception) {
         logger.warn("Could not look for exhausted jobs of {}; the next sweep retries", consumer.name, e)
         emptyList()
     }
 
-    private fun candidates(consumer: ConsumerInfo, subject: String): List<Long> {
+    private fun candidates(consumer: ConsumerInfo, subject: String, limit: Int): List<Long> {
         val bound = exhaustedBound(consumer)
         val found = mutableListOf<Long>()
         var next = if (bound > 0L) nextStored(1L, subject) else null
-        while (next != null && next <= bound && found.size < maxPerSweep) {
+        while (next != null && next <= bound && found.size < limit) {
             found += next
             next = nextStored(next + 1, subject)
         }

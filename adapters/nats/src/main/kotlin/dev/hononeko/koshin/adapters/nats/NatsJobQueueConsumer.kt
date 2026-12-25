@@ -87,8 +87,17 @@ class NatsJobQueueConsumer(
         val seqId = if (streamSeq > 0) streamSeq.toString() else java.util.UUID.randomUUID().toString()
         val dlqMsgId = "dlq:poison:$stream:$seqId"
 
-        val headers = if (msg.headers != null) Headers(msg.headers) else Headers()
-        val originalMsgId = headers.getFirst("Nats-Msg-Id")
+        val headers = Headers()
+        var originalMsgId: String? = null
+        msg.headers?.let { existing ->
+            existing.keySet().forEach { key ->
+                if (key.equals("Nats-Msg-Id", ignoreCase = true)) {
+                    originalMsgId = existing.getFirst(key)
+                } else if (!key.startsWith("Nats-", ignoreCase = true)) {
+                    existing.get(key)?.forEach { value -> headers.add(key, value) }
+                }
+            }
+        }
         if (originalMsgId != null) {
             headers.put("Koshin-Original-Msg-Id", originalMsgId)
         }
@@ -129,36 +138,47 @@ class NatsJobQueueConsumer(
         }
     }
 
-    private fun getSubscription(scope: CredentialScope): JetStreamSubscription = subscriptions.computeIfAbsent(scope) {
-        val durable = config.consumerNameFor(scope)
-        val filterSubject = config.jobsSubjectFor(scope)
-        val pso = PullSubscribeOptions.builder()
-            .stream(config.jobsStreamName)
-            .durable(durable)
-            .bind(true)
-            .build()
+    private fun getSubscription(scope: CredentialScope): JetStreamSubscription {
+        subscriptions[scope]?.let { existing ->
+            if (existing.isActive) return existing
+            forget(scope, existing)
+        }
+        return subscriptions.computeIfAbsent(scope) {
+            val durable = config.consumerNameFor(scope)
+            val filterSubject = config.jobsSubjectFor(scope)
+            val pso = PullSubscribeOptions.builder()
+                .stream(config.jobsStreamName)
+                .durable(durable)
+                .bind(true)
+                .build()
 
-        logger.debug(
-            "Binding pull subscription to stream {} durable {} on subject {}",
-            config.jobsStreamName,
-            durable,
-            filterSubject,
-        )
-        js.subscribe(filterSubject, pso)
+            logger.debug(
+                "Binding pull subscription to stream {} durable {} on subject {}",
+                config.jobsStreamName,
+                durable,
+                filterSubject,
+            )
+            js.subscribe(filterSubject, pso)
+        }
     }
 
-    override fun close() {
-        subscriptions.values.forEach { sub ->
+    /** Drops cached pull subscriptions (e.g. after reconnect or consumer cleanup). */
+    fun clearSubscriptions() {
+        val iterator = subscriptions.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            iterator.remove()
             runCatching {
-                if (sub.isActive) {
-                    sub.unsubscribe()
+                if (entry.value.isActive) {
+                    entry.value.unsubscribe()
                 }
             }.onFailure { e ->
-                logger.warn("Failed to unsubscribe pull subscription", e)
+                logger.warn("Failed to unsubscribe pull subscription for {}", entry.key, e)
             }
         }
-        subscriptions.clear()
     }
+
+    override fun close() = clearSubscriptions()
 
     companion object {
         private const val MAX_ERROR_HEADER_LENGTH = 200

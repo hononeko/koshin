@@ -27,6 +27,9 @@ data class ValkeyConfig(
         require(commandTimeout.isFinite() && commandTimeout.isPositive()) {
             "commandTimeout must be positive and finite: $commandTimeout"
         }
+        require(lockReplicaAckTimeoutMs == 0L || lockReplicaAckTimeoutMs < commandTimeout.inWholeMilliseconds) {
+            "lockReplicaAckTimeoutMs ($lockReplicaAckTimeoutMs) must be < commandTimeout ($commandTimeout)"
+        }
         require(sentinelPassword == null || sentinelPassword.isNotEmpty()) { "sentinelPassword cannot be empty" }
         require(sentinelUsername == null || sentinelUsername.isNotBlank()) { "sentinelUsername cannot be blank" }
         require(sentinelUsername == null || sentinelPassword != null) { "sentinelUsername needs a sentinelPassword" }
@@ -36,7 +39,9 @@ data class ValkeyConfig(
     fun toRedisUri(): RedisURI {
         val uri = RedisURI.create(valkeyUrl)
         if (!hasExplicitTimeoutQueryParam(valkeyUrl)) {
-            uri.timeout = commandTimeout.toJavaDuration()
+            val timeout = commandTimeout.toJavaDuration()
+            uri.timeout = timeout
+            uri.sentinels.forEach { sentinel -> sentinel.timeout = timeout }
         }
         sentinelPassword?.let { password ->
             uri.sentinels.forEach { sentinel ->
@@ -50,7 +55,7 @@ data class ValkeyConfig(
         return uri
     }
 
-    override fun toString(): String = "ValkeyConfig(valkeyUrl=${valkeyUrl.replace(USER_INFO, "***@")}, " +
+    override fun toString(): String = "ValkeyConfig(valkeyUrl=${redactUrl(valkeyUrl)}, " +
         "keyPrefix=$keyPrefix, lockReplicaAckTimeoutMs=$lockReplicaAckTimeoutMs, commandTimeout=$commandTimeout, " +
         "sentinelUsername=$sentinelUsername, sentinelPassword=${if (sentinelPassword == null) "null" else "***"})"
 
@@ -75,6 +80,11 @@ data class ValkeyConfig(
     companion object {
         const val DEFAULT_VALKEY_URL = "redis://koshin-valkey:6379"
         private val USER_INFO = Regex("(?<=://)[^@/]+@")
+        private val QUERY_SECRET = Regex("(?i)(?<=([?&;](?:password|sentinelPassword)=))[^&;]+")
+
+        private fun redactUrl(url: String): String = url
+            .replace(USER_INFO, "***@")
+            .replace(QUERY_SECRET, "***")
         const val DEFAULT_KEY_PREFIX = "koshin"
         const val DEFAULT_LOCK_REPLICA_ACK_TIMEOUT_MS = 0L
         const val DEFAULT_COMMAND_TIMEOUT_SECONDS = 5L

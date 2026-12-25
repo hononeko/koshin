@@ -198,4 +198,26 @@ class MaxDeliverDlqForwarderTest {
         forwarder.close()
         assertFalse(forwarder.isRunning)
     }
+
+    @Test
+    fun `moveToDeadLetter strips Nats control headers and handles blank subject platform`() {
+        every { jsm.getMessage(config.jobsStreamName, 30) } returns mockk<MessageInfo> {
+            every { isMessage } returns true
+            every { subject } returns "renovate.jobs."
+            every { data } returns "not-json".toByteArray()
+            every { this@mockk.headers } returns Headers()
+                .put("Nats-Msg-Id", "orig-1")
+                .put("Nats-Expected-Stream", "RENOVATE_JOBS")
+                .put("X-Custom", "keep")
+        }
+        every { js.publish("renovate.dlq.unknown", capture(headers), any<ByteArray>(), any<PublishOptions>()) } returns
+            mockk<PublishAck> { every { isDuplicate } returns false }
+        every { jsm.deleteMessage(config.jobsStreamName, 30) } returns true
+
+        assertTrue(forwarder.moveToDeadLetter(30, 5, MaxDeliverDlqForwarder.SOURCE_SWEEP))
+        assertEquals("keep", headers.captured.getFirst("X-Custom"))
+        assertEquals("orig-1", headers.captured.getFirst("Koshin-Original-Msg-Id"))
+        org.junit.jupiter.api.Assertions.assertNull(headers.captured.getFirst("Nats-Msg-Id"))
+        org.junit.jupiter.api.Assertions.assertNull(headers.captured.getFirst("Nats-Expected-Stream"))
+    }
 }
