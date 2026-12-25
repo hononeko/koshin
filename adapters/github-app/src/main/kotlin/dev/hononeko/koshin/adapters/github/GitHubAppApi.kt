@@ -91,10 +91,10 @@ internal class GitHubAppApi(private val http: HttpClient, private val apiBase: S
     }
 
     suspend fun installations(): List<InstallationInfo> =
-        paginate("/app/installations?per_page=$PAGE_SIZE", appAuth()) { json.decodeFromString(it) }
+        paginate("/app/installations?per_page=$PAGE_SIZE", ::appAuth) { json.decodeFromString(it) }
 
     suspend fun installationRepositories(token: String): List<RepositoryInfo> =
-        paginate("/installation/repositories?per_page=$PAGE_SIZE", token) {
+        paginate("/installation/repositories?per_page=$PAGE_SIZE", { token }) {
             json.decodeFromString<InstallationRepositories>(it).repositories
         }
 
@@ -110,12 +110,16 @@ internal class GitHubAppApi(private val http: HttpClient, private val apiBase: S
         return if (notFound) response else response.orThrow("GET $path")
     }
 
-    /** Follows `Link: <…>; rel="next"` until the last page. */
-    private suspend fun <T> paginate(path: String, bearer: String, page: (String) -> List<T>): List<T> {
+    /** Follows `Link: <…>; rel="next"` until the last page, re-minting bearer tokens per page when needed. */
+    private suspend fun <T> paginate(path: String, bearer: () -> String, page: (String) -> List<T>): List<T> {
         val items = mutableListOf<T>()
         var url: String? = apiBase + path
+        var pageCount = 0
         while (url != null) {
-            val response = http.get(url) { headers(bearer) }.orThrow("GET $path")
+            if (++pageCount > MAX_PAGES) {
+                throw IOException("Pagination exceeded $MAX_PAGES pages for $path")
+            }
+            val response = http.get(url) { headers(bearer()) }.orThrow("GET $path")
             items += page(response.bodyAsText())
             url = response.headers[HttpHeaders.Link]?.let { NEXT_LINK.find(it)?.groupValues?.get(1) }
             // The token goes along: never to another host, e.g. one a proxy in front of GHES rewrote the links to.
@@ -128,6 +132,7 @@ internal class GitHubAppApi(private val http: HttpClient, private val apiBase: S
 
     private fun HttpRequestBuilder.headers(bearer: String?) {
         header(HttpHeaders.Accept, "application/vnd.github+json")
+        header(HttpHeaders.UserAgent, USER_AGENT)
         header("X-GitHub-Api-Version", API_VERSION)
         bearer?.let { header(HttpHeaders.Authorization, "Bearer $it") }
     }
@@ -152,7 +157,9 @@ internal class GitHubAppApi(private val http: HttpClient, private val apiBase: S
 
     companion object {
         const val API_VERSION = "2022-11-28"
+        private const val USER_AGENT = "koshin"
         private const val PAGE_SIZE = 100
+        private const val MAX_PAGES = 1000
         private const val MAX_ERROR = 200
         private val NEXT_LINK = Regex("""<([^>]+)>;\s*rel="next"""")
         private val json = Json { ignoreUnknownKeys = true }

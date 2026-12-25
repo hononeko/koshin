@@ -96,5 +96,25 @@ class GitHubAppConfigTest {
         assertEquals(GitHubAppConfig.DEFAULT_API_URL, config.apiUrl)
         assertEquals(DisallowedAction.IGNORE, config.disallowedAction)
         assertEquals(emptyList<String>(), config.allowedAccounts)
+
+        // Malformed non-empty allow-lists fail closed instead of silently allowing all accounts.
+        assertThrows<IllegalArgumentException> {
+            GitHubAppConfig.fromEnv(
+                mapOf(
+                    "GITHUB_APP_ID" to "123",
+                    "GITHUB_APP_PRIVATE_KEY_PATH" to "/tmp/key.pem",
+                    "GITHUB_APP_ALLOWED_ACCOUNTS" to " , , ",
+                ),
+            )
+        }
+        assertThrows<IllegalArgumentException> {
+            GitHubAppConfig.fromEnv(
+                mapOf(
+                    "GITHUB_APP_ID" to "123",
+                    "GITHUB_APP_PRIVATE_KEY_PATH" to "/tmp/key.pem",
+                    "GITHUB_APP_ALLOWED_ACCOUNTS" to "   ",
+                ),
+            )
+        }
     }
 }

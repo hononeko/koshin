@@ -1,9 +1,11 @@
 package dev.hononeko.koshin.adapters.github
 
 import io.ktor.client.HttpClient
+import io.ktor.client.call.save
 import io.ktor.client.engine.HttpClientEngine
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.HttpRequestRetry
+import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.api.Send
 import io.ktor.client.plugins.api.createClientPlugin
 import io.ktor.client.statement.HttpResponse
@@ -12,6 +14,7 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.util.AttributeKey
 import kotlinx.coroutines.delay
+import java.io.IOException
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.time.format.DateTimeParseException
@@ -59,8 +62,14 @@ fun gitHubHttpClient(
 ): HttpClient {
     val policy = RateLimitRetryPolicy(retry, clock, random)
     return HttpClient(engine) {
+        install(HttpTimeout) {
+            connectTimeoutMillis = CONNECT_TIMEOUT_MS
+            socketTimeoutMillis = SOCKET_TIMEOUT_MS
+            requestTimeoutMillis = REQUEST_TIMEOUT_MS
+        }
         install(HttpRequestRetry) {
             retryIf(retry.maxRetries) { _, response -> policy.shouldRetry(response) }
+            retryOnExceptionIf(retry.maxRetries) { _, cause -> cause is IOException && cause !is GitHubApiException }
             delayMillis(respectRetryAfterHeader = false) { attempt ->
                 policy.delayFor(response, attempt).inWholeMilliseconds
             }
@@ -70,6 +79,10 @@ fun gitHubHttpClient(
         install(SecondaryRateLimitTagger)
     }
 }
+
+private const val CONNECT_TIMEOUT_MS = 10_000L
+private const val SOCKET_TIMEOUT_MS = 30_000L
+private const val REQUEST_TIMEOUT_MS = 30_000L
 
 internal class RateLimitRetryPolicy(
     private val retry: HttpRetryConfig,
@@ -85,7 +98,7 @@ internal class RateLimitRetryPolicy(
 
     fun delayFor(response: HttpResponse?, attempt: Int): Duration {
         val backoff = minOf(retry.baseDelay * 2.0.pow(attempt - 1), retry.maxDelay)
-        val jittered = backoff * (1 + random.nextDouble() * JITTER)
+        val jittered = minOf(backoff * (1 + random.nextDouble() * JITTER), retry.maxDelay)
         return maxOf(response?.let(::requiredWait) ?: Duration.ZERO, jittered)
     }
 
@@ -130,11 +143,12 @@ private val SecondaryRateLimit = AttributeKey<Unit>("GitHubSecondaryRateLimit")
 private val SecondaryRateLimitTagger = createClientPlugin("GitHubSecondaryRateLimitTagger") {
     on(Send) { request ->
         val call = proceed(request)
-        if (call.response.status == HttpStatusCode.Forbidden &&
-            call.response.bodyAsText().contains("secondary rate limit", ignoreCase = true)
-        ) {
-            call.attributes.put(SecondaryRateLimit, Unit)
+        if (call.response.status != HttpStatusCode.Forbidden) return@on call
+        // Save before reading so downstream error handling (GitHubAppApi.orThrow) can still read the 403 body.
+        val saved = call.save()
+        if (saved.response.bodyAsText().contains("secondary rate limit", ignoreCase = true)) {
+            saved.attributes.put(SecondaryRateLimit, Unit)
         }
-        call
+        saved
     }
 }

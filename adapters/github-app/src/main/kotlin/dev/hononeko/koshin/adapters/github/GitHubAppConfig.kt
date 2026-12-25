@@ -71,10 +71,19 @@ data class GitHubAppConfig(
                 "GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY_PATH must be set together"
             }
             val apiUrl = env["GITHUB_API_URL"]?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_API_URL
-            val allowed = env["GITHUB_APP_ALLOWED_ACCOUNTS"].orEmpty()
-                .split(',')
-                .map { it.trim() }
-                .filter { it.isNotEmpty() }
+            val rawAllowed = env["GITHUB_APP_ALLOWED_ACCOUNTS"]
+            val allowed = if (rawAllowed.isNullOrEmpty()) {
+                emptyList()
+            } else {
+                rawAllowed.split(',')
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .also {
+                        require(it.isNotEmpty()) {
+                            "GITHUB_APP_ALLOWED_ACCOUNTS is set but contains no valid accounts: '$rawAllowed'"
+                        }
+                    }
+            }
             val action = env["GITHUB_APP_DISALLOWED_ACTION"]?.takeIf { it.isNotBlank() }
                 ?.let { DisallowedAction.fromString(it) }
                 ?: DisallowedAction.IGNORE

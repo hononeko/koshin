@@ -112,7 +112,7 @@ class GitHubAppTest {
         assertEquals("RS256", jwt.algorithm)
         assertEquals("1234", jwt.issuer)
         assertEquals((now - 60.seconds).toJavaInstant(), jwt.issuedAtAsInstant)
-        assertEquals((now + 9.minutes).toJavaInstant(), jwt.expiresAtAsInstant)
+        assertEquals((now + 8.minutes).toJavaInstant(), jwt.expiresAtAsInstant)
         assertTrue(jwt.expiresAtAsInstant.epochSecond - jwt.issuedAtAsInstant.epochSecond <= 600)
     }
 
@@ -124,6 +124,15 @@ class GitHubAppTest {
         assertEquals(fromPkcs8.privateExponent, fromPkcs1.privateExponent)
         assertThrows<IllegalArgumentException> { PemKeys.rsaPrivateKey(pem("CERTIFICATE", byteArrayOf(1))) }
         assertThrows<IllegalArgumentException> { PemKeys.rsaPrivateKey("not a key") }
+        val encrypted = """
+            -----BEGIN RSA PRIVATE KEY-----
+            Proc-Type: 4,ENCRYPTED
+            DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF
+
+            AAAA
+            -----END RSA PRIVATE KEY-----
+        """.trimIndent()
+        assertThrows<IllegalArgumentException> { PemKeys.rsaPrivateKey(encrypted) }
     }
 
     @Test
@@ -263,9 +272,10 @@ class GitHubAppTest {
     fun `discovery skips an installation it can't get a token for`() = runTest {
         route = { call ->
             when (call) {
-                "GET /app/installations?per_page=100" -> json("""[{"id":1},{"id":2}]""")
+                "GET /app/installations?per_page=100" -> json("""[{"id":1},{"id":2},{"id":3}]""")
                 "POST /app/installations/1/access_tokens" -> status(403)
-                "POST /app/installations/2/access_tokens" -> json(tokenJson("ghs_two"))
+                "POST /app/installations/2/access_tokens" -> throw java.io.IOException("connection reset")
+                "POST /app/installations/3/access_tokens" -> json(tokenJson("ghs_three"))
                 "GET /installation/repositories?per_page=100" -> json("""{"repositories":[{"full_name":"org/b"}]}""")
                 else -> error("No route for $call")
             }

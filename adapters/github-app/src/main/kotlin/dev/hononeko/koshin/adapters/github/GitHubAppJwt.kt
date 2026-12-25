@@ -30,8 +30,8 @@ class GitHubAppJwt(private val appId: String, privateKey: RSAPrivateKey, private
         /** Issued in the past, as GitHub recommends, so a clock slightly ahead of GitHub's still works. */
         val CLOCK_DRIFT: Duration = 60.seconds
 
-        /** GitHub accepts at most 10 minutes between `iat` and `exp`. */
-        val LIFETIME: Duration = 9.minutes
+        /** GitHub accepts at most 10 minutes between `iat` and `exp`; 8m + 60s drift leaves a 60s safety margin. */
+        val LIFETIME: Duration = 8.minutes
 
         fun fromPem(appId: String, pem: String, clock: Clock = Clock.System) =
             GitHubAppJwt(appId, PemKeys.rsaPrivateKey(pem), clock)
@@ -54,7 +54,11 @@ internal object PemKeys {
 
     fun rsaPrivateKey(pem: String): RSAPrivateKey {
         val match = requireNotNull(PEM.find(pem)) { "No PEM private key found" }
-        val der = Base64.getMimeDecoder().decode(match.groupValues[2].trim())
+        val body = match.groupValues[2].trim()
+        require(!body.contains("ENCRYPTED", ignoreCase = true) && !body.contains("DEK-Info:", ignoreCase = true)) {
+            "Encrypted PEM private keys are not supported; supply an unencrypted key"
+        }
+        val der = Base64.getMimeDecoder().decode(body)
         val pkcs8 = when (val type = match.groupValues[1]) {
             "PRIVATE KEY" -> der
             "RSA PRIVATE KEY" -> pkcs1ToPkcs8(der)

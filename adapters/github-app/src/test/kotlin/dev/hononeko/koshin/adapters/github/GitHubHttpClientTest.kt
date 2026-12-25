@@ -6,6 +6,7 @@ import io.ktor.client.engine.mock.MockRequestHandleScope
 import io.ktor.client.engine.mock.respond
 import io.ktor.client.request.HttpResponseData
 import io.ktor.client.request.get
+import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import kotlinx.coroutines.test.runTest
@@ -131,7 +132,9 @@ class GitHubHttpClientTest {
             """{"message":"Resource not accessible by integration"}""",
             "x-ratelimit-remaining" to "4999",
         )
-        assertEquals(403, get(client(responses = arrayOf(forbidden, ok))))
+        val forbiddenResponse = client(responses = arrayOf(forbidden, ok)).get("https://api.github.com/app")
+        assertEquals(403, forbiddenResponse.status.value)
+        assertTrue(forbiddenResponse.bodyAsText().contains("Resource not accessible by integration"))
         assertEquals(1, attempts)
         assertEquals(404, get(client(responses = arrayOf(status(404), ok))))
         assertEquals(1, attempts)
