@@ -718,6 +718,13 @@
         "schedule": {
           "type": "string"
         },
+        "ttlSecondsAfterFinished": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
         "image": {
           "type": "object",
           "properties": {

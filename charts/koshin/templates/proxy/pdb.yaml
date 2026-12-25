@@ -1,4 +1,4 @@
-{{- if .Values.proxy.podDisruptionBudget.enabled }}
+{{- if and .Values.proxy.podDisruptionBudget.enabled (gt (int .Values.proxy.replicas) 1) }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:

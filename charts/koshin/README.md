@@ -448,6 +448,7 @@ Kubernetes: `>=1.30.0-0`
 | sweeper.image.tag | string | `"8.24.0"` | Sweeper image tag |
 | sweeper.resources | object | `{"limits":{"memory":"64Mi"},"requests":{"cpu":"10m","memory":"16Mi"}}` | Sweeper resources |
 | sweeper.schedule | string | `"0 */6 * * *"` | Cron schedule |
+| sweeper.ttlSecondsAfterFinished | int | `3600` | `ttlSecondsAfterFinished` of sweeper Jobs (cleans up completed and failed Jobs after this many seconds; `null` disables) |
 | tests.jobProcessing.enabled | bool | `false` | `helm test` also triggers a Renovate run of `repository` and waits until a worker acknowledges it, and with `worker.autoscaling` checks the burst workers: one starts and exits again with `minReplicas: 0`, none starts with `minReplicas: 1`. Off by default because it starts a real run; needs `INTERNAL_TRIGGER_TOKEN` and the `nats` subchart. |
 | tests.jobProcessing.platform | string | `"github"` | Platform of the test repository |
 | tests.jobProcessing.repository | string | `"hononeko/koshin"` | Repository the test triggers |
@@ -514,7 +515,7 @@ Kubernetes: `>=1.30.0-0`
 | worker.renovate.image.repository | string | `"renovatebot/renovate"` | Renovate image repository. Use a `-full` image: it ships the tools Renovate runs (`binarySource=global`). |
 | worker.renovate.image.tag | string | `"45.52.0-full"` | Renovate version, upgradable without a koshin release |
 | worker.renovate.resources | object | `{"limits":{"memory":"4Gi"},"requests":{"cpu":"500m","memory":"1Gi"}}` | Resources of the `renovate` container, where Renovate runs |
-| worker.renovateRedisUrl | string | `""` | `RENOVATE_REDIS_URL`: Renovate's package cache. Default: the `valkey-cache` subchart, else the coordination Valkey when it's a plain `redis://` URL. |
+| worker.renovateRedisUrl | string | `""` | `RENOVATE_REDIS_URL`: Renovate's package cache. Default: the `valkey-cache` subchart (never falls back to the coordination Valkey). |
 | worker.replicas | int | `1` | Worker replicas when `autoscaling.enabled` is false |
 | worker.repoCache.bucket | string | `"koshin-repo-cache"` | `REPO_CACHE_BUCKET`: Object Store bucket |
 | worker.repoCache.maxBytes | int | `536870912` | `REPO_CACHE_MAX_BYTES`: bucket size cap; it shares JetStream storage with the job streams |
@@ -530,7 +531,7 @@ Kubernetes: `>=1.30.0-0`
 | worker.secrets.gitlabToken | string | `""` | `GITLAB_TOKEN` |
 | worker.securityContext | object | `{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}` | Security context of the `worker` and `renovate` containers |
 | worker.serviceAccount.annotations | object | `{}` | Worker ServiceAccount annotations |
-| worker.terminationGracePeriodSeconds | int | `30` | Grace period covering the SIGTERM path (kill the CLI, release the lock, NAK), not a full run |
+| worker.terminationGracePeriodSeconds | int | `45` | Grace period covering the SIGTERM path (warm lease drop, CLI kill, lock release, NAK, sidecar stop), not a full run |
 | worker.tolerations | list | `[]` | Worker tolerations |
 | worker.topologySpreadConstraints | list | `[]` | Worker topology spread constraints |
 | worker.workspaceSizeLimit | string | `"10Gi"` | Size of the `emptyDir` holding per-run workspaces and Renovate's caches |

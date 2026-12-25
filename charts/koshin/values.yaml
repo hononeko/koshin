@@ -288,8 +288,8 @@ worker:
       pathStyle: true
       # -- Existing Secret with `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` (and optionally `AWS_REGION`)
       existingSecret: ""
-  # -- `RENOVATE_REDIS_URL`: Renovate's package cache. Default: the `valkey-cache` subchart, else the coordination
-  # Valkey when it's a plain `redis://` URL.
+  # -- `RENOVATE_REDIS_URL`: Renovate's package cache. Default: the `valkey-cache` subchart (never falls back to the
+  # coordination Valkey).
   renovateRedisUrl: ""
   autoscaling:
     # -- The proxy starts burst worker `Job`s from the worker `PodTemplate` as jobs queue up, and they exit once the
@@ -315,8 +315,8 @@ worker:
   podDisruptionBudget:
     # -- Create a PodDisruptionBudget for the workers (`maxUnavailable: 1`, for node drains). Default: on in `ha`.
     enabled: null
-  # -- Grace period covering the SIGTERM path (kill the CLI, release the lock, NAK), not a full run
-  terminationGracePeriodSeconds: 30
+  # -- Grace period covering the SIGTERM path (warm lease drop, CLI kill, lock release, NAK, sidecar stop), not a full run
+  terminationGracePeriodSeconds: 45
   # -- Size of the `emptyDir` holding per-run workspaces and Renovate's caches
   workspaceSizeLimit: 10Gi
   # -- Resources of the `worker` container (koshin itself)
@@ -390,6 +390,8 @@ sweeper:
   enabled: true
   # -- Cron schedule
   schedule: "0 */6 * * *"
+  # -- `ttlSecondsAfterFinished` of sweeper Jobs (cleans up completed and failed Jobs after this many seconds; `null` disables)
+  ttlSecondsAfterFinished: 3600
   image:
     # -- Sweeper image (any image with curl)
     repository: docker.io/curlimages/curl

@@ -116,7 +116,7 @@ Image reference; pass (dict "ctx" $ "image" .Values.proxy.image). Without a `reg
 {{- end }}
 {{- end }}
 
-{{/* RENOVATE_REDIS_URL, or empty to let the worker fall back on a plain redis:// VALKEY_URL */}}
+{{/* RENOVATE_REDIS_URL, from explicit config or the valkey-cache subchart (never coordination Valkey) */}}
 {{- define "koshin.renovateRedisUrl" -}}
 {{- if .Values.worker.renovateRedisUrl }}
 {{- .Values.worker.renovateRedisUrl }}
