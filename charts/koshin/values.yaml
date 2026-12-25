@@ -333,7 +333,7 @@ worker:
       # -- Renovate image repository. Use a `-full` image: it ships the tools Renovate runs (`binarySource=global`).
       repository: renovatebot/renovate
       # -- Renovate version, upgradable without a koshin release
-      tag: 44.178.3-full
+      tag: 45.52.0-full
       # -- Renovate image digest; takes precedence over the tag
       digest: ""
       # -- Pull policy of the Renovate image (default: `image.pullPolicy`)

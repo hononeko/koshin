@@ -69,7 +69,7 @@ services:
 
   # Renovate runs here, without the worker's secrets: the worker hands it each run over the runner socket
   renovate:
-    image: ghcr.io/renovatebot/renovate:44.178.3-full
+    image: ghcr.io/renovatebot/renovate:45.52.0-full
     # containerbase's entrypoint, without Renovate's, which would take a missing runner for a repository name
     entrypoint: ["/usr/local/sbin/docker-entrypoint.sh"]
     command: ["/opt/koshin/bin/koshin-runner"]
